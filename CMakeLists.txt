@@ -6,7 +6,7 @@ project(completion LANGUAGES CXX)
 include(FetchContent)
 FetchContent_Declare(metrics GIT_REPOSITORY https://github.com/Kronuz/metrics.git GIT_TAG 4cd64db406a2a4845b00b4be00ed7fd560a85b22)
 # Shared owning PMR allocation contexts, without global allocation overrides.
-FetchContent_Declare(allocators GIT_REPOSITORY https://github.com/Kronuz/allocators.git GIT_TAG ae775ab995db8e9875e97eae0f01cf634383cd97)
+FetchContent_Declare(allocators GIT_REPOSITORY https://github.com/Kronuz/allocators.git GIT_TAG 73baa4664efce5f4c6d196439113db9325bbb925)
 FetchContent_MakeAvailable(metrics allocators)
 
 find_package(Threads REQUIRED)
