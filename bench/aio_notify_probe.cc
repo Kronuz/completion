@@ -64,7 +64,11 @@ int main(int argc, char **argv) {
 		std::perror("open");
 		return 1;
 	}
+#ifdef SIGEV_KEVENT
 	submit(fd, kq, SIGEV_KEVENT, "SIGEV_KEVENT");
+#else
+	std::printf("%-13s aio_write: not declared by this SDK\n", "SIGEV_KEVENT");
+#endif
 	submit(fd, kq, SIGEV_THREAD, "SIGEV_THREAD");
 	submit(fd, kq, SIGEV_NONE, "SIGEV_NONE");
 	aiocb cb = control(fd);
