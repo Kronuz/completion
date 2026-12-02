@@ -5,7 +5,11 @@
 A native queue has one notification descriptor (`notification_descriptor()`). A loop that waits on
 it alone reaps every primitive the moment it finishes: each finished primitive makes it readable,
 and the first `poll()` after that returns the completion. `AsioCompletionDriver` waits on a
-duplicate of it, alongside a 1 ms timer that is only a watchdog against a lost wake.
+duplicate of it with one `async_wait`, bounded by a 1 ms `task::deadline` on the scheduler's timer
+wheel: a watchdog against a lost wake, which fires one wheel tick (1 ms) late at most. The wake
+ends the wait at once; the deadline is disarmed when the wait returns, with no Asio timer or
+operation group to cancel and reap, so the coroutine resumes in the handler that saw the wake.
+If the descriptor's wait fails, the driver polls every 1 ms (`task::sleep_for`) from then on.
 
 | Platform | Primitive | Runs on | What makes the descriptor readable |
 |---|---|---|---|
@@ -35,6 +39,9 @@ counted in `CompletionStats::notification_errors`) leaves the result in place fo
 - `test/queue_wake_test.cc` (CTest `completion_queue_wake`): writes, reads and syncs on a
   `PosixFile`, each awaited by `poll(2)` on the descriptor alone with a 2 s bound, each result
   checked by value, reaped by the first `poll()` after the wake.
+- `test/driver_watchdog_test.cc` (CTest `completion_driver_watchdog`): every wake lost (the driver
+  watches a descriptor nothing writes); each write is still reaped by the deadline, by value,
+  within a bound.
 - `test/completion_stress_test.cc` (CTest `completion_stress`): concurrent operations of writes,
   reads and syncs through the driver while another thread cancels some; every submitted primitive
   completes exactly once. CI runs it under TSan.

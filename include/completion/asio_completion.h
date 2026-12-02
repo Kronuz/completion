@@ -26,8 +26,6 @@
 #include "metrics.hh"
 #include "task_asio.hh"
 #include <array>
-#include <asio/deferred.hpp>
-#include <asio/experimental/parallel_group.hpp>
 #include <asio/posix/stream_descriptor.hpp>
 #include <atomic>
 #include <cassert>
@@ -81,8 +79,8 @@ class AsioCompletionDriver : public std::enable_shared_from_this<AsioCompletionD
   public:
 	AsioCompletionDriver(task::asio_scheduler &scheduler, std::shared_ptr<Queue> queue,
 						 bool collect_metrics = false)
-		: owner_(task::scheduler_ref::of(scheduler)), queue_(std::move(queue)),
-		  notification_(scheduler.executor()), timer_(scheduler.executor()) {
+		: scheduler_(scheduler), owner_(task::scheduler_ref::of(scheduler)), queue_(std::move(queue)),
+		  notification_(scheduler.executor()) {
 		if (!queue_) {
 			throw std::invalid_argument("null completion queue");
 		}
@@ -307,30 +305,18 @@ class AsioCompletionDriver : public std::enable_shared_from_this<AsioCompletionD
 					}
 					break;
 				}
-				// Bounded polling also protects against a lost fallback wakeup.
-				// The descriptor provides prompt readiness where supported.
-				timer_.expires_after(std::chrono::milliseconds(1));
+				// The descriptor wakes the wait when the primitive finishes; a 1 ms deadline on the
+				// scheduler's wheel bounds it, a watchdog against a lost wake.
 				if (notification_failed_) {
-					auto error = co_await task::await_asio<void(asio::error_code)>(
-						[&](auto handler) { timer_.async_wait(std::move(handler)); });
-					if (error) {
-						throw std::system_error(error);
-					}
-				} else {
-					// The first of the two ends the wait; the other is cancelled and reaped.
-					auto [order, notification_error, timer_error] = co_await task::await_asio<void(
-						std::array<std::size_t, 2>, asio::error_code, asio::error_code)>([&](auto handler) {
-						asio::experimental::make_parallel_group(
-							notification_.async_wait(asio::posix::stream_descriptor::wait_read, asio::deferred),
-							timer_.async_wait(asio::deferred))
-							.async_wait(asio::experimental::wait_for_one(), std::move(handler));
-					});
-					if (notification_error && notification_error != asio::error::operation_aborted) {
-						notification_failed_ = true;
-					}
-					if (order[0] == 1 && timer_error) {
-						throw std::system_error(timer_error);
-					}
+					co_await task::sleep_for(std::chrono::milliseconds(1));
+					continue;
+				}
+				task::deadline<task::asio_scheduler> watchdog(scheduler_, task::asio_scheduler::clock::now() + std::chrono::milliseconds(1));
+				auto error = co_await task::await_asio<void(asio::error_code)>(
+					[&](auto handler) { notification_.async_wait(asio::posix::stream_descriptor::wait_read, std::move(handler)); },
+					watchdog.token());
+				if (error && error != asio::error::operation_aborted) {
+					notification_failed_ = true;
 				}
 			}
 			if (single)
@@ -348,10 +334,10 @@ class AsioCompletionDriver : public std::enable_shared_from_this<AsioCompletionD
 		return elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
 	}
 	std::unique_ptr<CompletionDriverMetrics> metrics_;
+	task::asio_scheduler &scheduler_;
 	task::scheduler_ref owner_;
 	std::shared_ptr<Queue> queue_;
 	asio::posix::stream_descriptor notification_;
-	asio::steady_timer timer_;
 	std::array<Waiting, 2> waiting_;  // by IOLane
 	bool slot_taken_ = false, notification_failed_ = false;
 };

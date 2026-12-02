@@ -14,6 +14,7 @@
 //   inline-loop      InlineCompletion, the task on the asio loop
 //   driver           AsioCompletionDriver<NativeCompletionQueue> on a PosixIO file
 //   worker           the same driver on a wrapped file, which the BSD queue's fallback worker runs
+//   handoff          (kqueue hosts) the worker path's floor: a semaphore to a thread, EVFILT_USER back
 // Each write is stamped where it passes: start, submitted() (the queue took it), the file call's
 // start and end (wrapped files only), complete() (the loop reaped it), and the return to the task.
 #include "completion/asio_completion.h"
@@ -21,7 +22,13 @@
 #include "completion/posix.h"
 #include "completion/seam.h"
 #include "probe.h"
+#include <atomic>
 #include <cstring>
+#include <semaphore>
+#include <thread>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/event.h>
+#endif
 #include <map>
 #include <memory>
 #include <string>
@@ -102,13 +109,14 @@ struct Config {
 	std::string bytes;
 };
 
-enum class Arm { inline_blocking, inline_loop, driver, worker };
+enum class Arm { inline_blocking, inline_loop, driver, worker, handoff };
 const char *name(Arm arm) {
 	switch (arm) {
 	case Arm::inline_blocking: return "inline-blocking";
 	case Arm::inline_loop: return "inline-loop";
 	case Arm::driver: return "driver";
 	case Arm::worker: return "worker";
+	case Arm::handoff: return "handoff";
 	}
 	return "?";
 }
@@ -136,6 +144,54 @@ struct Trial {
 	j::CompletionStats stats{};  // the queue's, for the driver arms
 };
 
+// The floor under the worker path, with no scheduler and no driver: a thread blocked on a
+// semaphore runs the write and triggers EVFILT_USER; the timing thread waits in kevent(), for
+// the gap and then for the trigger. Two thread wakes, as the driver's worker path pays.
+void handoff([[maybe_unused]] const Config &config, [[maybe_unused]] j::IO &io, [[maybe_unused]] StampedFile &file,
+			 [[maybe_unused]] std::vector<Sample> &samples) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+	const int queue = ::kqueue();
+	struct kevent event{};
+	EV_SET(&event, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+	if (queue < 0 || ::kevent(queue, &event, 1, nullptr, 0, nullptr) < 0) { throw std::runtime_error("handoff kqueue"); }
+	std::binary_semaphore work{0};
+	std::atomic<bool> stop{false};
+	std::uint64_t offset = 0;
+	std::atomic<std::size_t> count{0};  // published before the trigger
+	std::thread worker([&] {
+		for (;;) {
+			work.acquire();
+			if (stop.load()) { return; }
+			count.store(file.write_at(offset, config.bytes), std::memory_order_release);
+			struct kevent trigger{};
+			EV_SET(&trigger, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+			::kevent(queue, &trigger, 1, nullptr, 0, nullptr);
+		}
+	});
+	const auto gap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(config.gap).count();
+	for (int i = 0; i < config.warmup + config.writes; ++i) {
+		struct kevent out{};
+		timespec gap{static_cast<time_t>(gap_ns / 1'000'000'000), static_cast<long>(gap_ns % 1'000'000'000)};
+		::kevent(queue, nullptr, 0, &out, 1, &gap);  // the loop's idle wait
+		offset = static_cast<std::uint64_t>(i) * config.bytes.size();
+		const auto start = Clock::now();
+		work.release();
+		while (::kevent(queue, nullptr, 0, &out, 1, nullptr) != 1) {}
+		const auto end = Clock::now();
+		if (count.exchange(0, std::memory_order_acquire) != config.bytes.size()) { throw std::runtime_error("handoff: short write"); }
+		if (i >= config.warmup) {
+			samples.push_back({0, us(start, file.io_start), us(start, file.io_end), us(start, end), us(start, end)});
+		}
+	}
+	stop = true;
+	work.release();
+	worker.join();
+	::close(queue);
+#else
+	throw std::runtime_error("handoff: kqueue only");
+#endif
+}
+
 Trial run_arm(const Config &config, Arm arm, int index) {
 	probe::ScratchDirectory scratch(config.dir);
 	j::PosixIO io(scratch.path(), j::PosixIOOptions{.flush_mode = j::FlushMode::plain});
@@ -150,7 +206,10 @@ Trial run_arm(const Config &config, Arm arm, int index) {
 	std::exception_ptr failure;
 	bool finished = false;
 	auto done = [&](std::exception_ptr error) { failure = error; finished = true; };
-	if (arm == Arm::inline_blocking) {
+	if (arm == Arm::handoff) {
+		handoff(config, io, *stamped, trial.samples);
+		finished = true;
+	} else if (arm == Arm::inline_blocking) {
 		task::blocking_scheduler scheduler;
 		j::InlineCompletion engine;
 		task::spawn(task::scheduler_ref::of(scheduler),
@@ -198,7 +257,10 @@ int main(int argc, char **argv) {
 		config.bytes.assign(static_cast<std::size_t>(probe::integer_argument(argc, argv, 5, 4096)), 'w');
 		std::vector<Arm> arms;
 		const std::string chosen = argc > 6 ? argv[6] : "all";
-		for (Arm arm : {Arm::inline_blocking, Arm::inline_loop, Arm::driver, Arm::worker}) {
+		for (Arm arm : {Arm::inline_blocking, Arm::inline_loop, Arm::driver, Arm::worker, Arm::handoff}) {
+#if !defined(__APPLE__) && !defined(__FreeBSD__)
+			if (arm == Arm::handoff) { continue; }
+#endif
 			if (chosen == "all" || chosen.find(name(arm)) != std::string::npos) { arms.push_back(arm); }
 		}
 		if (arms.empty()) { throw std::runtime_error("no arm named " + chosen); }
