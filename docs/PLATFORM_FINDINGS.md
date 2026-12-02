@@ -291,3 +291,46 @@ nothing. An unsupported directory lock fails closed in `both`, so a filesystem w
 deployment filesystem first. Until every process that can address a directory takes the
 same protocol, keep it under one protocol: a directory-only owner is safe only where no
 file-only owner can ever reach the directory, including during creation.
+
+## 10. Completion wake: Darwin AIO cannot notify a kqueue
+
+Xapiand measured single-write latency through this library on macOS x86_64 (6 trials x 500
+PUTs of one small document, medians of the trials' p50 and p99): `AsioCompletionDriver` p50
+1.12 ms, p99 3.95 ms, against `InlineCompletion` on the same Asio loop at 0.93 / 1.50 ms. The
+queue submitted each write as `aio_write` with `SIGEV_NONE`, so nothing woke the loop when it
+finished: the driver reaped it on its 1 ms watchdog poll.
+
+`bench/aio_notify_probe.cc` asks the host which notifications an AIO write can deliver. macOS
+15.8 (Darwin 24.6, x86_64): `SIGEV_KEVENT` and `SIGEV_THREAD` fail at `aio_write` with `EAGAIN`;
+`EVFILT_AIO` registration fails with `ENOTSUP`; `SIGEV_NONE` is accepted and the kqueue stays
+silent; `SIGEV_SIGNAL` reaches a kqueue through `EVFILT_SIGNAL`, but only with a process-wide
+signal disposition. FreeBSD accepts `SIGEV_KEVENT`.
+
+**In this library:** macOS runs every primitive on the queue's worker, which triggers
+`EVFILT_USER` when it stores the result, so the loop wakes as the write finishes
+([mechanisms/completion-wake.md](mechanisms/completion-wake.md)). Darwin's AIO already ran each
+request on a kernel thread, and the queue has one slot, so nothing is lost by it. The Asio
+driver waits on the descriptor alone, bounded by a 1 ms `task::deadline`, instead of an Asio
+operation group of the descriptor and a timer, which resumed the coroutine only after the
+cancelled timer's handler had run. FreeBSD keeps native AIO with `SIGEV_KEVENT`; Linux is
+unchanged.
+
+**Where the time goes.** `bench/write_latency_probe.cc` times one 4 KiB append per write,
+500 us idle between writes, through `InlineCompletion` (on a `task::blocking_scheduler` and on
+the Asio loop), the driver, the driver on a file only the worker can run, and the handoff floor
+(a semaphore to a thread, `EVFILT_USER` back, no scheduler), and stamps each write's stages.
+A screen on macOS 15.8 x86_64 (i9-9980HK, APFS), at a light hold on a shared host, 3 trials x
+300 writes, medians in microseconds (the exclusive before/after rows replace it):
+
+| Arm | p50 | p99 | submit to the worker's call | the write | its end to the loop's reap |
+|---|---|---|---|---|---|
+| `InlineCompletion`, blocking scheduler | 55 | 410 | - | 52 | - |
+| `InlineCompletion`, Asio loop | 54 | 313 | - | 52 | - |
+| driver (every primitive on the worker) | 93 | 455 | 15 | 53 | 22 |
+| handoff floor, no scheduler | 77 | - | 11 | 47 | 17 |
+
+The driver pays two thread wakes that inline does not: the worker's, from its semaphore, and
+the loop's, from `kevent`. Together they are about 25-30 us of the driver's 38 us p50 over inline;
+the driver's own wait adds about 5 us over the floor (25-30 us before the deadline replaced the
+operation group). Spinning the loop or the worker would remove the wakes at the cost of CPU;
+this library does not.
