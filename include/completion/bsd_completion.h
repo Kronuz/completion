@@ -40,8 +40,9 @@ namespace kronuz::journal {
 
 // One funded primitive and one reserved completion slot. The owning executor
 // submits and polls; the fallback worker performs IO only, never state changes.
-// macOS uses native AIO reads/writes with bounded owner-side completion polling.
-// FreeBSD also uses native aio_fsync (O_DSYNC for SyncData) and SIGEV_KEVENT notification.
+// FreeBSD runs reads, writes and syncs (aio_fsync, O_DSYNC for SyncData) as native AIO with
+// SIGEV_KEVENT notification. macOS runs every primitive on the worker: its AIO cannot notify a
+// kqueue (docs/PLATFORM_FINDINGS.md, "Completion wake"), and the worker's EVFILT_USER can.
 class BsdCompletionQueue {
   public:
 	BsdCompletionQueue() {
@@ -77,13 +78,7 @@ class BsdCompletionQueue {
 		::close(queue_);
 	}
 	int notification_descriptor() const noexcept { return queue_; }
-	bool needs_native_polling() const noexcept {
-#ifdef __APPLE__
-		return true;
-#else
-		return false;
-#endif
-	}
+	bool needs_native_polling() const noexcept { return false; }
 	CompletionStats stats() const noexcept {
 		auto result = stats_;
 		result.notification_errors += wake_errors_.load(std::memory_order_relaxed);
@@ -102,31 +97,26 @@ class BsdCompletionQueue {
 			throw std::invalid_argument("invalid IO primitive");
 		}
 		// Validate every native argument before marking this primitive submitted.
-		auto file = std::dynamic_pointer_cast<detail::PosixFile>(request.file);
-		bool native = file && (request.kind == PrimitiveKind::Write || request.kind == PrimitiveKind::Read);
 #ifdef __FreeBSD__
-		native = native || (file && (request.kind == PrimitiveKind::Sync || request.kind == PrimitiveKind::SyncData));
-#endif
+		auto file = std::dynamic_pointer_cast<detail::PosixFile>(request.file);
+		const bool native = file && (request.kind == PrimitiveKind::Write || request.kind == PrimitiveKind::Read ||
+									 request.kind == PrimitiveKind::Sync || request.kind == PrimitiveKind::SyncData);
 		if (native) {
 			control_ = {};
 			control_.aio_fildes = file->native_handle();
 			control_.aio_offset = detail::checked_offset(request.offset);
 			control_.aio_buf = request.kind == PrimitiveKind::Read ? request.destination_bytes.data() : const_cast<char *>(request.bytes.data());
 			control_.aio_nbytes = request.kind == PrimitiveKind::Read ? request.destination_bytes.size() : request.bytes.size();
-#ifdef __FreeBSD__
 			control_.aio_sigevent.sigev_notify = SIGEV_KEVENT;
 			control_.aio_sigevent.sigev_notify_kqueue = queue_;
 			control_.aio_sigevent.sigev_value.sival_ptr = this;
-#else
-			// Darwin 24 rejects SIGEV_KEVENT even with a newer SDK. Avoid
-			// installing a process-global signal handler to observe completion.
-			control_.aio_sigevent.sigev_notify = SIGEV_NONE;
-#endif
 		}
+#endif
 		operation->submitted();
 		pending_ = operation;
 		request_ = std::move(request);
 		stats_.maximum_outstanding = 1;
+#ifdef __FreeBSD__
 		if (native) {
 			int result;
 			if (request_.kind == PrimitiveKind::Read) { result = ::aio_read(&control_); }
@@ -157,6 +147,7 @@ class BsdCompletionQueue {
 				return true;
 			}
 		}
+#endif
 		++stats_.fallback_submitted;
 		stats_.submitted(request_.kind, false);
 		fallback_pending_ = true;

@@ -6,6 +6,18 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-02
+
+### Changed
+
+- **macOS completions wake the loop at once.** `BsdCompletionQueue` on macOS runs every primitive,
+  reads and writes included, on its worker, whose `EVFILT_USER` trigger makes the notification
+  descriptor readable when the primitive finishes. Darwin's POSIX AIO cannot notify a kqueue
+  (`SIGEV_KEVENT` and `SIGEV_THREAD` are refused, `EVFILT_AIO` is unsupported), so a native
+  write waited for `AsioCompletionDriver`'s 1 ms watchdog poll. FreeBSD (AIO with
+  `SIGEV_KEVENT`) and Linux are unchanged; `needs_native_polling()` is false on every platform.
+  See `docs/mechanisms/completion-wake.md` and `docs/PLATFORM_FINDINGS.md`, "Completion wake".
+
 ## 2026-12-01
 
 ### Added
