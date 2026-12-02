@@ -10,13 +10,15 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
-- **`IO::flush_device()`**: a pure virtual that flushes the device's write cache now, in any flush
-  mode, plain included: `F_FULLFSYNC` on macOS (through `owner.lock` while held, else the
-  directory), `fsync` on the directory on Linux and FreeBSD. It throws `std::system_error` as
-  `sync_directory()` does, never settles for a weaker call, and the `SyncTimer` times it as a
-  `SyncRun::call`. Every `IO` implements it (a double that never flushes throws or does nothing).
-  `PosixIO` is the implementation behind the thread pool, io_uring and AIO queues. See
-  `docs/mechanisms/flush-mode.md`.
+- **`IO::flush_device()`**: a pure virtual that asks the device to flush its write cache now, in
+  any flush mode, plain included, for the writes already synced. macOS: `F_FULLFSYNC` (through
+  `owner.lock` while held, else the directory); call it after the syncs of the writes it must
+  cover. Linux: `syncfs` on the directory (the filesystem's `sync_fs`: journal or log forced, block
+  layer flushed on ext4 and XFS). FreeBSD: the directory's `fsync`, which gives no cache-flush
+  guarantee on UFS. It throws `std::system_error` as `sync_directory()` does, never settles for a
+  weaker call, and the `SyncTimer` times it as a `SyncRun::call`. Every `IO` must implement it (the
+  member is pure). On Linux `PosixIO::replace_sync_calls` takes a fourth argument, the `syncfs`
+  call. See `docs/mechanisms/flush-mode.md`.
 - **`SyncTimer`** and **`SyncRun`** (`posix_sync.h`, aliased in `kronuz::io::completion`):
   `PosixIO::time_syncs(timer)` installs a timer told each sync's start and end, whichever backend
   runs it. A blocking call (`fsync`, `fdatasync`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, on the calling

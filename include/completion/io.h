@@ -271,10 +271,13 @@ public:
 	// failures throw. A backend supporting reclamation overrides both hooks.
 	virtual std::unique_ptr<File> open_reclaim_candidate(std::string_view name) { return open_existing(name); }
 	virtual void sync_directory() = 0;
-	// Flushes the device's write cache now, whatever the flush mode, plain included: F_FULLFSYNC
-	// on macOS, the directory fsync on Linux and FreeBSD (where fsync already flushes). Throws
-	// std::system_error as sync_directory() does, and a failed flush is never replaced by a weaker
-	// call. Synchronous: it returns once the cache is flushed.
+	// Asks the device to flush its write cache now, whatever the flush mode, plain included, for
+	// the writes already synced. macOS: F_FULLFSYNC (a drive cache flush; call it after the syncs
+	// of the writes it must cover). Linux: syncfs on the directory's filesystem (the filesystem's
+	// sync_fs: its journal or log is forced and the block layer flushes, on ext4 and XFS).
+	// FreeBSD: the directory's fsync, which UFS does not turn into a cache flush: no flush is
+	// guaranteed there. Throws std::system_error as sync_directory() does; a failed flush is
+	// never replaced by a weaker call. Synchronous. Details: docs/mechanisms/flush-mode.md.
 	virtual void flush_device() = 0;
 	// Durable is the backend's promise: PosixIO's FlushMode::plain on macOS survives a crash, not
 	// a power loss (posix_sync.h).

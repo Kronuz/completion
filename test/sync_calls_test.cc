@@ -459,6 +459,7 @@ std::string name_of(int fd) {
 int record_fsync(int fd) { calls.push_back("fsync:" + name_of(fd)); return ::fsync(fd); }
 #ifdef __linux__
 int record_fdatasync(int fd) { calls.push_back("fdatasync:" + name_of(fd)); return ::fdatasync(fd); }
+int record_syncfs(int fd) { calls.push_back("syncfs:" + name_of(fd)); return ::syncfs(fd); }
 #endif
 int warnings = 0;
 // Every call site, in order; the same log in both modes is the claim.
@@ -469,7 +470,7 @@ std::vector<std::string> sequence(const std::filesystem::path& base, j::FlushMod
 	const j::PosixIOOptions options{.flush_mode = mode, .barrier_warning = [](void*, const j::BarrierWarning&) { ++warnings; }};
 	j::PosixIO io(directory, options);
 #ifdef __linux__
-	io.replace_sync_calls(&record_fsync, &record_fdatasync, nullptr);
+	io.replace_sync_calls(&record_fsync, &record_fdatasync, nullptr, &record_syncfs);
 #else
 	io.replace_sync_calls(&record_fsync);
 #endif
@@ -503,10 +504,10 @@ int main(int argc, char **argv) {
 	const auto plain = sequence(base, j::FlushMode::plain, "plain");
 	const auto full = sequence(base, j::FlushMode::full, "full");
 	// owner.lock; ordered = durable (a, b, c, dir); sync_files (a, b, c); dir; dir; File::sync; File::sync_data;
-	// flush_device (the directory fsync).
+	// flush_device (Linux: syncfs on the directory; FreeBSD: the directory fsync).
 #ifdef __linux__
 	const std::vector<std::string> want{"fsync:owner.lock", "fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:a", "fsync:b", "fsync:c", "fsync:dir",
-		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fdatasync:a", "fsync:dir"};
+		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fdatasync:a", "syncfs:dir"};
 #else
 	const std::vector<std::string> want{"fsync:owner.lock", "fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:a", "fsync:b", "fsync:c", "fsync:dir",
 		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fsync:a", "fsync:dir"};

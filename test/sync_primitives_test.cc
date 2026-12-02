@@ -316,8 +316,8 @@ void table_rows() {
 		check(sync_call(site, plain, Platform::macos) == (site == Site::order ? Call::barrier_fsync : site == Site::device ? Call::full_fsync : Call::fsync),
 			"macOS plain is fsync, F_BARRIERFSYNC at an ordering point, and F_FULLFSYNC for the device flush");
 		for (auto mode : {full, plain}) {
-			check(sync_call(site, mode, Platform::linux_kernel) == (site == Site::data ? Call::fdatasync : Call::fsync),
-				"Linux is fsync, and fdatasync for sync_data, in both modes");
+			check(sync_call(site, mode, Platform::linux_kernel) == (site == Site::data ? Call::fdatasync : site == Site::device ? Call::syncfs : Call::fsync),
+				"Linux is fsync, fdatasync for sync_data, and syncfs for the device flush, in both modes");
 			check(sync_call(site, mode, Platform::other) == Call::fsync, "elsewhere fsync, in both modes");
 		}
 	}

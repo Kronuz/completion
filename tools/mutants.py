@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Mutation check of the owner lock and the SyncFiles and OrderFiles primitives.
 
-Applies each of 35 small breaks to the owner-lock, sync and staging code (include/completion/posix.h, posix_sync.h, io.h, image.h)
+Applies each of 36 small breaks to the owner-lock, sync and staging code (include/completion/posix.h, posix_sync.h, io.h, image.h)
 in a scratch copy of the repository, rebuilds the CTest suite, runs it, and requires the
 outcome to be the one expected: the suite fails (the mutant is killed) or, for the mutants
 whose break nothing can observe, passes (it survives). m1 to m14 are the ones the CL-2 review
@@ -214,6 +214,10 @@ MUTANTS = [
            '\t\tcase SyncSite::device: return SyncCall::full_fsync;', '\t\tcase SyncSite::device: return SyncCall::fsync;',
            expect={"Darwin": "killed", "default": "survived"},
            why="only macOS reads the macOS row; sync_primitives_test table_rows and sync_calls_test record the call"),
+    Mutant("d3", "Linux's device flush is a directory fsync", POSIX_SYNC,
+           '\t\treturn site == SyncSite::data ? SyncCall::fdatasync : site == SyncSite::device ? SyncCall::syncfs : SyncCall::fsync;',
+           '\t\treturn site == SyncSite::data ? SyncCall::fdatasync : SyncCall::fsync;',
+           why="sync_primitives_test table_rows reads every platform's row at run time, so every host kills it; sync_calls_test records syncfs on Linux"),
     Mutant("t2", "a staged image does not close its file after a failure", IMAGE,
            '\t\tconst bool managed = policy_ != PreparationFilePolicy::Retain;',
            '\t\tconst bool managed = policy_ == PreparationFilePolicy::CloseAfterSeal;',

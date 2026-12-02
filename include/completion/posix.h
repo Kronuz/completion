@@ -150,17 +150,18 @@ public:
 	void replace_flock(FlockCall call) noexcept { flock_ = call ? call : &::flock; }
 	// A test seam: the system calls the sync paths issue on this platform; null is the system
 	// call. Call before opening the files it should see: a file keeps the calls it opened with.
-	// macOS: fsync and fcntl (F_FULLFSYNC, F_BARRIERFSYNC); Linux: fsync, fdatasync and the
-	// sync_file_range writeback hint; elsewhere: fsync. A process holds 255 distinct seams at most.
+	// macOS: fsync and fcntl (F_FULLFSYNC, F_BARRIERFSYNC); Linux: fsync, fdatasync, the
+	// sync_file_range writeback hint and syncfs (flush_device); elsewhere: fsync. A process holds 255 distinct seams at most.
 	// The timer stays.
 #ifdef __APPLE__
 	void replace_sync_calls(detail::FsyncCall fsync_call, detail::FcntlCall fcntl_call) {
 		reseam({fsync_call ? fsync_call : &::fsync, fcntl_call ? fcntl_call : &detail::default_fcntl, sync_timer()});
 	}
 #elif defined(__linux__)
-	void replace_sync_calls(detail::FsyncCall fsync_call, detail::FsyncCall fdatasync_call, detail::WritebackCall writeback_call) {
+	void replace_sync_calls(detail::FsyncCall fsync_call, detail::FsyncCall fdatasync_call, detail::WritebackCall writeback_call,
+			detail::FsyncCall syncfs_call = nullptr) {
 		reseam({fsync_call ? fsync_call : &::fsync, fdatasync_call ? fdatasync_call : &::fdatasync,
-			writeback_call ? writeback_call : &detail::default_writeback, sync_timer()});
+			writeback_call ? writeback_call : &detail::default_writeback, syncfs_call ? syncfs_call : &::syncfs, sync_timer()});
 	}
 #else
 	void replace_sync_calls(detail::FsyncCall fsync_call) { reseam({fsync_call ? fsync_call : &::fsync, sync_timer()}); }
@@ -286,12 +287,13 @@ public:
 		do { result = sync_calls_.issue(call, owner >= 0 ? owner : directory_); } while (result < 0 && errno == EINTR);
 		if (result < 0) { detail::system_failure("durably sync journal file"); }
 	}
-	// The device's write cache, flushed now in either mode (sync_call's device row): through the
-	// owner file while one is held, else the directory, on macOS; the directory fsync elsewhere.
+	// The device flush of sync_call's device row, in either mode: F_FULLFSYNC (macOS, through the
+	// owner file while one is held, else the directory), syncfs on the directory (Linux), the
+	// directory fsync (FreeBSD). What each promises: docs/mechanisms/flush-mode.md.
 	void flush_device() override {
 		const SyncCall call = sync_call(SyncSite::device, sync_calls_.mode);
 		const int owner = owner_fd_.load();
-		const int fd = call == SyncCall::fsync || owner < 0 ? directory_ : owner;
+		const int fd = call == SyncCall::full_fsync && owner >= 0 ? owner : directory_;
 		int result;
 		do { result = sync_calls_.issue(call, fd); } while (result < 0 && errno == EINTR);
 		if (result < 0) { detail::system_failure("flush journal device"); }

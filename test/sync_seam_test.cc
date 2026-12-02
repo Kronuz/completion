@@ -295,7 +295,7 @@ void replace_slow(c::PosixIO &io) {
 #ifdef __APPLE__
 	io.replace_sync_calls(&slow_call<::fsync>, nullptr);
 #elif defined(__linux__)
-	io.replace_sync_calls(&slow_call<::fsync>, &slow_call<::fdatasync>, nullptr);
+	io.replace_sync_calls(&slow_call<::fsync>, &slow_call<::fdatasync>, nullptr, &slow_call<::syncfs>);
 #else
 	io.replace_sync_calls(&slow_call<::fsync>);
 #endif
@@ -332,7 +332,7 @@ void expect_call_pairs(bool worker, const std::string &at) {
 }
 
 // flush_device is one timed `call` pair on the caller's thread, in either mode: the directory
-// fsync (Linux, FreeBSD) or the full flush (macOS).
+// syncfs (Linux), the directory fsync (FreeBSD) or the full flush (macOS).
 void timing_flush_device(const std::filesystem::path &base) {
 	for (auto mode : {c::FlushMode::plain, c::FlushMode::full}) {
 		const std::string at = mode == c::FlushMode::plain ? " (plain)" : " (full)";
@@ -350,7 +350,7 @@ void timing_flush_device(const std::filesystem::path &base) {
 		check(told[0].at >= before && told[1].at <= after && told[0].thread == std::this_thread::get_id() && told[1].thread == told[0].thread,
 			  ("flush_device is told on the caller's thread, inside the call" + at).c_str());
 #ifndef __APPLE__
-		check(called.size() == 1 && told[1].at - told[0].at >= slow, ("flush_device's directory fsync is the call told" + at).c_str());
+		check(called.size() == 1 && told[1].at - told[0].at >= slow, ("flush_device's flush (Linux syncfs, FreeBSD directory fsync) is the call told" + at).c_str());
 #endif
 	}
 }

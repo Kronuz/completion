@@ -61,7 +61,7 @@ private:
 // flush_device's flush.
 enum class SyncSite { file, data, directory, order, device };
 // The call a site makes after any staged fsync; `fsync` there means the staged fsync was all.
-enum class SyncCall { fsync, fdatasync, full_fsync, barrier_fsync };
+enum class SyncCall { fsync, fdatasync, full_fsync, barrier_fsync, syncfs };
 enum class SyncPlatform { macos, linux_kernel, other };
 #if defined(__APPLE__)
 inline constexpr SyncPlatform host_sync_platform = SyncPlatform::macos;
@@ -73,7 +73,7 @@ inline constexpr SyncPlatform host_sync_platform = SyncPlatform::other;
 // The one place a flush mode becomes a call. macOS: full is F_FULLFSYNC everywhere; plain is
 // fsync, and F_BARRIERFSYNC at an ordering point. Linux: fsync, and fdatasync for sync_data, in
 // either mode. Elsewhere: fsync. The device site flushes whatever the mode: F_FULLFSYNC on macOS,
-// the directory fsync elsewhere.
+// syncfs on Linux, the directory fsync on FreeBSD (docs/mechanisms/flush-mode.md).
 constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platform = host_sync_platform) noexcept {
 	switch (platform) {
 	case SyncPlatform::macos:
@@ -87,7 +87,7 @@ constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platfor
 		}
 		break;
 	case SyncPlatform::linux_kernel:
-		return site == SyncSite::data ? SyncCall::fdatasync : SyncCall::fsync;
+		return site == SyncSite::data ? SyncCall::fdatasync : site == SyncSite::device ? SyncCall::syncfs : SyncCall::fsync;
 	case SyncPlatform::other:
 		break;
 	}
@@ -130,6 +130,7 @@ struct SyncSeam {
 #ifdef __linux__
 	FsyncCall fdatasync_call = &::fdatasync;
 	WritebackCall writeback_call = &default_writeback;
+	FsyncCall syncfs_call = &::syncfs;
 #endif
 	SyncTimer timer = nullptr;
 	constexpr bool operator==(const SyncSeam&) const noexcept = default;
@@ -189,6 +190,7 @@ struct SyncCalls {
 #ifdef __linux__
 	int sync_data(int fd) const { return timed([&] { return calls().fdatasync_call(fd); }); }
 	int writeback(int fd) const { return calls().writeback_call(fd); }
+	int sync_filesystem(int fd) const { return timed([&] { return calls().syncfs_call(fd); }); }
 #endif
 	// One call sync_call chose, once; a call this platform lacks fails with ENOTSUP. Never
 	// replaced by another call: a failed F_FULLFSYNC fails, whatever its errno.
@@ -197,6 +199,7 @@ struct SyncCalls {
 		case SyncCall::fsync: return sync(fd);
 #ifdef __linux__
 		case SyncCall::fdatasync: return sync_data(fd);
+		case SyncCall::syncfs: return sync_filesystem(fd);
 #endif
 #ifdef __APPLE__
 		case SyncCall::full_fsync: return full_sync(fd);

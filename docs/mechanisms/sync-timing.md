@@ -16,7 +16,7 @@ The timer lives in the file's `SyncSeam` beside its sync calls, so a `PosixFile`
 
 | Backend | Primitive | Start reported | End reported | `run` | Thread |
 |---|---|---|---|---|---|
-| Any thread that runs the call (`drive_synchronously`, `InlineCompletion`, `HeldCompletion`, a queue's fallback worker, `PosixIO`'s own methods) | every durable sync call: `fsync`, `fdatasync`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, `IO::flush_device`'s flush, each EINTR retry its own | before the call | after it returns, error or not | `call` | the caller's |
+| Any thread that runs the call (`drive_synchronously`, `InlineCompletion`, `HeldCompletion`, a queue's fallback worker, `PosixIO`'s own methods) | every durable sync call: `fsync`, `fdatasync`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, `IO::flush_device`'s flush (`syncfs` on Linux), each EINTR retry its own | before the call | after it returns, error or not | `call` | the caller's |
 | Linux ring | `Sync`, `SyncData` of a `PosixFile`; `DirectorySync` of a `PosixIO` | before the entry is published to the ring | when `poll` consumes its completion, error or not | `queued` | the queue's owner |
 | FreeBSD queue | `Sync`, `SyncData` of a `PosixFile` | before `aio_fsync` | when `poll` reaps it with `aio_return`; at once when `aio_fsync` refuses it (a fallback then reports its own `call`) | `queued` | the queue's owner |
 
