@@ -136,6 +136,8 @@ public:
 	int native_handle() const noexcept { return fd_; }
 	// The flush mode its syncs follow, its backend's at open.
 	FlushMode flush_mode() const noexcept { return calls_.mode; }
+	// Trusted completion backends report a native Sync or SyncData through it.
+	SyncTimer sync_timer() const noexcept { return calls_.timer(); }
 	std::uint64_t size() override {
 		struct stat status{};
 		if (::fstat(fd_, &status)) { system_failure("stat journal size"); }

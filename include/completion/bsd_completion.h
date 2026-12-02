@@ -34,6 +34,7 @@
 #include <semaphore>
 #include <sys/event.h>
 #include <thread>
+#include <utility>
 
 namespace kronuz::journal {
 
@@ -130,7 +131,16 @@ class BsdCompletionQueue {
 			int result;
 			if (request_.kind == PrimitiveKind::Read) { result = ::aio_read(&control_); }
 			else if (request_.kind == PrimitiveKind::Write) { result = ::aio_write(&control_); }
-			else { result = ::aio_fsync(request_.kind == PrimitiveKind::SyncData ? O_DSYNC : O_SYNC, &control_); }
+			else {
+				timer_ = file->sync_timer();
+				if (timer_) { timer_(SyncRun::queued, true); } // Before the kernel can start it.
+				result = ::aio_fsync(request_.kind == PrimitiveKind::SyncData ? O_DSYNC : O_SYNC, &control_);
+				if (result != 0 && timer_) {
+					const auto error = errno;
+					std::exchange(timer_, nullptr)(SyncRun::queued, false); // Refused: it never ran.
+					errno = error;
+				}
+			}
 			if (result == 0) {
 				native_pending_ = true;
 				++stats_.native_submitted;
@@ -174,6 +184,7 @@ class BsdCompletionQueue {
 			}
 			auto count = ::aio_return(&control_); // Reap the original exactly once.
 			native_pending_ = false;
+			if (const auto timer = std::exchange(timer_, nullptr)) { timer(SyncRun::queued, false); }
 			++stats_.native_completed;
 			result_ = {};
 			result_.token = request_.token;
@@ -238,6 +249,7 @@ class BsdCompletionQueue {
 	MutationRequest request_;
 	MutationCompletion result_;
 	aiocb control_{};
+	SyncTimer timer_ = nullptr; // the queued sync in flight, told its end when reaped
 	CompletionStats stats_;
 };
 } // namespace kronuz::journal

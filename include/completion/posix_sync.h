@@ -21,8 +21,8 @@
  */
 
 // How PosixIO syncs files: the flush mode and sync_call, the one table from a sync site to the
-// call it makes; the sync system calls a test replaces; file_sync; and files_sync_devices, which
-// stages a batch and flushes each device once.
+// call it makes; the sync system calls a test replaces and the timer a host installs; file_sync;
+// and files_sync_devices, which stages a batch and flushes each device once.
 
 #pragma once
 
@@ -96,6 +96,13 @@ constexpr bool batch_weakens(FlushMode file, FlushMode batch, SyncPlatform platf
 	return file == FlushMode::full && sync_call(SyncSite::file, file, platform) != sync_call(SyncSite::file, batch, platform);
 }
 
+// How a timed sync runs: `call` blocks the reporting thread from its start to its end; `queued` is
+// a native queue's (io_uring, aio_fsync), started in submit and ended in the poll that reaps it, on
+// the queue's owner, which runs on meanwhile (docs/mechanisms/sync-timing.md).
+enum class SyncRun : unsigned char { call, queued };
+// Told each sync's start (`started`) and end, on every backend, on the thread that reports it.
+using SyncTimer = void (*)(SyncRun run, bool started) noexcept;
+
 namespace detail {
 // The sync system calls PosixIO issues; a test replaces them through PosixIO::replace_sync_calls
 // to record the real call sequence on this platform.
@@ -111,7 +118,7 @@ inline bool barrier_unsupported(int error) { return error == ENOTSUP || error ==
 using WritebackCall = int (*)(int fd);
 inline int default_writeback(int fd) { return ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE); }
 #endif
-// The system calls the sync paths issue; the default is the system's.
+// The system calls the sync paths issue, the default the system's, and the timer told of each sync.
 struct SyncSeam {
 	FsyncCall fsync_call = &::fsync;
 #ifdef __APPLE__
@@ -121,6 +128,7 @@ struct SyncSeam {
 	FsyncCall fdatasync_call = &::fdatasync;
 	WritebackCall writeback_call = &default_writeback;
 #endif
+	SyncTimer timer = nullptr;
 	constexpr bool operator==(const SyncSeam&) const noexcept = default;
 };
 // Every seam in use, each once, so a file names its seam in one byte: 0 is the default, and an
@@ -148,23 +156,35 @@ struct SyncCalls {
 	FlushMode mode;
 	std::uint8_t seam = 0;  // sync_seams.entries' index
 	const SyncSeam& calls() const noexcept { return sync_seams.entries[seam]; }
-	int sync(int fd) const { return calls().fsync_call(fd); }
+	SyncTimer timer() const noexcept { return calls().timer; }
+	// One sync call, its start and end told to the timer; errno is the call's.
+	template <class Call> int timed(Call call) const {
+		const SyncTimer told = timer();
+		if (!told) { return call(); }
+		told(SyncRun::call, true);
+		const int result = call();
+		const int error = errno;
+		told(SyncRun::call, false);
+		errno = error;
+		return result;
+	}
+	int sync(int fd) const { return timed([&] { return calls().fsync_call(fd); }); }
 #ifdef __APPLE__
 	int stat(int fd, struct stat* status) const { return ::fstat(fd, status); }
-	int full_sync(int fd) const { return calls().fcntl_call(fd, F_FULLFSYNC); }
+	int full_sync(int fd) const { return timed([&] { return calls().fcntl_call(fd, F_FULLFSYNC); }); }
 	// F_BARRIERFSYNC, 0 when it ordered; where the filesystem lacks the call, the stronger
 	// full flush, 1 when it succeeded. Any other error (EIO, ...) is the barrier's own failure
 	// and is returned, never retried.
 	int barrier(int fd) const {
 		int result;
-		do { result = calls().fcntl_call(fd, F_BARRIERFSYNC); } while (result < 0 && errno == EINTR);
+		do { result = timed([&] { return calls().fcntl_call(fd, F_BARRIERFSYNC); }); } while (result < 0 && errno == EINTR);
 		if (result >= 0 || !barrier_unsupported(errno)) { return result < 0 ? result : 0; }
 		do { result = full_sync(fd); } while (result < 0 && errno == EINTR);
 		return result < 0 ? result : 1;
 	}
 #endif
 #ifdef __linux__
-	int sync_data(int fd) const { return calls().fdatasync_call(fd); }
+	int sync_data(int fd) const { return timed([&] { return calls().fdatasync_call(fd); }); }
 	int writeback(int fd) const { return calls().writeback_call(fd); }
 #endif
 	// One call sync_call chose, once; a call this platform lacks fails with ENOTSUP. Never

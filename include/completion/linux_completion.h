@@ -36,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <thread>
+#include <utility>
 
 namespace kronuz::journal {
 enum class LinuxCompletionPolicy { Automatic, RequireNative, Fallback };
@@ -107,8 +108,9 @@ class LinuxCompletionQueue {
 		if (!CompletionStats::supported(request.kind))
 			throw std::invalid_argument("invalid IO primitive");
 		io_uring_sqe entry{};
+		SyncTimer timer = nullptr;
 		// All checks and owned basename allocations precede publication.
-		bool native = prepare(entry, operation->io(), request);
+		bool native = prepare(entry, timer, operation->io(), request);
 		if (native && identifier_ == UINT64_MAX)
 			throw std::overflow_error("completion identifier exhausted");
 		if (native && load(sq_tail_) - load(sq_head_) >= parameters_.sq_entries)
@@ -130,6 +132,8 @@ class LinuxCompletionQueue {
 		sqes_[index] = entry;
 		sq_array_[index] = index;
 		native_pending_ = true;
+		if ((timer_ = timer))
+			timer(SyncRun::queued, true); // Before the kernel can start it.
 		++stats_.native_submitted;
 		stats_.submitted(request_.kind, true);
 		store(sq_tail_, tail + 1); // Kernel may now own the original request.
@@ -157,6 +161,8 @@ class LinuxCompletionQueue {
 				throw std::logic_error("unexpected IO completion ownership");
 			store(cq_head_, head + 1);
 			native_pending_ = false;
+			if (const auto timer = std::exchange(timer_, nullptr))
+				timer(SyncRun::queued, false);
 			++stats_.native_completed;
 			result_ = {};
 			result_.token = request_.token;
@@ -252,7 +258,8 @@ class LinuxCompletionQueue {
 		if (::syscall(__NR_io_uring_register, ring_, IORING_REGISTER_EVENTFD, &wake_, 1) < 0)
 			detail::system_failure("register IO eventfd");
 	}
-	bool prepare(io_uring_sqe &entry, IO &io, const MutationRequest &request) {
+	// The entry for `request`, false when it runs on the fallback worker; a sync's timer in `timer`.
+	bool prepare(io_uring_sqe &entry, SyncTimer &timer, IO &io, const MutationRequest &request) {
 		if (ring_ < 0)
 			return false;
 		auto file = std::dynamic_pointer_cast<detail::PosixFile>(request.file);
@@ -283,12 +290,14 @@ class LinuxCompletionQueue {
 			entry.fd = file->native_handle();
 			if (request.kind == PrimitiveKind::SyncData)
 				entry.fsync_flags = IORING_FSYNC_DATASYNC;
+			timer = file->sync_timer();
 			return true;
 		case PrimitiveKind::DirectorySync:
 			if (!directory)
 				return false;
 			entry.opcode = IORING_OP_FSYNC;
 			entry.fd = directory->native_directory_handle();
+			timer = directory->sync_timer();
 			return true;
 		case PrimitiveKind::Replace:
 			if (!directory || !supported_[IORING_OP_RENAMEAT])
@@ -387,6 +396,7 @@ class LinuxCompletionQueue {
 	std::shared_ptr<IOOperation> pending_;
 	MutationRequest request_;
 	MutationCompletion result_;
+	SyncTimer timer_ = nullptr; // the ring's sync in flight, told its end when reaped
 	std::array<char, 129> source_, destination_;
 	CompletionStats stats_;
 };

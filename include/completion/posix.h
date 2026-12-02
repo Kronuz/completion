@@ -152,20 +152,28 @@ public:
 	// call. Call before opening the files it should see: a file keeps the calls it opened with.
 	// macOS: fsync and fcntl (F_FULLFSYNC, F_BARRIERFSYNC); Linux: fsync, fdatasync and the
 	// sync_file_range writeback hint; elsewhere: fsync. A process holds 255 distinct seams at most.
+	// The timer stays.
 #ifdef __APPLE__
 	void replace_sync_calls(detail::FsyncCall fsync_call, detail::FcntlCall fcntl_call) {
-		sync_calls_.seam = detail::intern_sync_seam({fsync_call ? fsync_call : &::fsync, fcntl_call ? fcntl_call : &detail::default_fcntl});
+		reseam({fsync_call ? fsync_call : &::fsync, fcntl_call ? fcntl_call : &detail::default_fcntl, sync_timer()});
 	}
 #elif defined(__linux__)
 	void replace_sync_calls(detail::FsyncCall fsync_call, detail::FsyncCall fdatasync_call, detail::WritebackCall writeback_call) {
-		sync_calls_.seam = detail::intern_sync_seam({fsync_call ? fsync_call : &::fsync, fdatasync_call ? fdatasync_call : &::fdatasync,
-			writeback_call ? writeback_call : &detail::default_writeback});
+		reseam({fsync_call ? fsync_call : &::fsync, fdatasync_call ? fdatasync_call : &::fdatasync,
+			writeback_call ? writeback_call : &detail::default_writeback, sync_timer()});
 	}
 #else
-	void replace_sync_calls(detail::FsyncCall fsync_call) {
-		sync_calls_.seam = detail::intern_sync_seam({fsync_call ? fsync_call : &::fsync});
-	}
+	void replace_sync_calls(detail::FsyncCall fsync_call) { reseam({fsync_call ? fsync_call : &::fsync, sync_timer()}); }
 #endif
+	// The timer told each sync's start and end, whichever backend runs it (sync-timing.md); null
+	// tells none. Call before opening the files it should see; the sync calls stay.
+	void time_syncs(SyncTimer timer) {
+		auto seam = sync_calls_.calls();
+		seam.timer = timer;
+		reseam(seam);
+	}
+	// Trusted completion backends report a native DirectorySync through it.
+	SyncTimer sync_timer() const noexcept { return sync_calls_.timer(); }
 #ifdef KRONUZ_COMPLETION_STATFS
 	using StatfsCall = int (*)(int fd, struct statfs* result);
 	// A test seam: the filesystem answer directory_filesystem classifies; null is fstatfs.
@@ -280,6 +288,7 @@ public:
 	}
 
 private:
+	void reseam(const detail::SyncSeam& seam) { sync_calls_.seam = detail::intern_sync_seam(seam); }
 	// The descriptors this backend's batch syncs. Every other file syncs itself first: another
 	// backend's file, and a PosixFile whose mode this batch would weaken (batch_weakens).
 	std::vector<int> batch_fds(std::span<File* const> files) {

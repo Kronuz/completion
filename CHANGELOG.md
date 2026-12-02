@@ -6,6 +6,20 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-01
+
+### Added
+
+- **`SyncTimer`** and **`SyncRun`** (`posix_sync.h`, aliased in `kronuz::io::completion`):
+  `PosixIO::time_syncs(timer)` installs a timer told each sync's start and end, whichever backend
+  runs it. A blocking call (`fsync`, `fdatasync`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, on the calling
+  thread or a queue's worker) reports `SyncRun::call` around the call; the Linux ring's
+  `IORING_OP_FSYNC` (`Sync`, `SyncData`, `DirectorySync`) and FreeBSD's `aio_fsync` (`Sync`,
+  `SyncData`) report `SyncRun::queued`, the start in `submit` before the kernel can start it and
+  the end in the `poll` that reaps it. It lives in the file's interned seam, so `PosixFile` stays
+  the same size; `replace_sync_calls` keeps it. `PosixIO::sync_timer()` and
+  `PosixFile::sync_timer()` name it. See `docs/mechanisms/sync-timing.md`.
+
 ## 2026-11-24
 
 ### Changed (breaking)
