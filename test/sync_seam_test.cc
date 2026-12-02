@@ -86,6 +86,7 @@ class SeamIO final : public c::IO {
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unused"); }
 	void remove(std::string_view) override { throw std::logic_error("unused"); }
 	void sync_directory() override { throw std::logic_error("unused"); }
+	void flush_device() override { throw std::logic_error("unused"); }
 	void sync_files(std::span<c::File *const> files) override {
 		if (!overridden_) { c::IO::sync_files(files); return; }
 		log_->push_back("seam:sync_files:" + std::to_string(files.size()) + ":" + names(files));
@@ -330,6 +331,30 @@ void expect_call_pairs(bool worker, const std::string &at) {
 	}
 }
 
+// flush_device is one timed `call` pair on the caller's thread, in either mode: the directory
+// fsync (Linux, FreeBSD) or the full flush (macOS).
+void timing_flush_device(const std::filesystem::path &base) {
+	for (auto mode : {c::FlushMode::plain, c::FlushMode::full}) {
+		const std::string at = mode == c::FlushMode::plain ? " (plain)" : " (full)";
+		c::PosixIO io(fresh(base, "timing-flush-device"), {.flush_mode = mode});
+		replace_slow(io);
+		io.time_syncs(&timer);
+		reset_timing();
+		const auto before = Clock::now();
+		io.flush_device();
+		const auto after = Clock::now();
+		std::lock_guard lock(timing_mutex);
+		check(told.size() == 2, ("flush_device is told once, start then end" + at).c_str());
+		check(told[0].run == c::SyncRun::call && told[0].started && told[1].run == c::SyncRun::call && !told[1].started,
+			  ("flush_device is told (call, start) then (call, end)" + at).c_str());
+		check(told[0].at >= before && told[1].at <= after && told[0].thread == std::this_thread::get_id() && told[1].thread == told[0].thread,
+			  ("flush_device is told on the caller's thread, inside the call" + at).c_str());
+#ifndef __APPLE__
+		check(called.size() == 1 && told[1].at - told[0].at >= slow, ("flush_device's directory fsync is the call told" + at).c_str());
+#endif
+	}
+}
+
 // The thread that blocks in each sync: the caller's (drive_synchronously, as InlineCompletion and
 // HeldCompletion run it) and a queue's fallback worker (the thread pool). Either order of
 // replace_sync_calls and time_syncs keeps both.
@@ -472,6 +497,7 @@ int main(int argc, char **argv) {
 	executor("inline loop", inline_route);
 	executor("native queue", queue_route);
 	timing_calls(argv[1]);
+	timing_flush_device(argv[1]);
 #if defined(__linux__) || defined(__FreeBSD__)
 	timing_native(argv[1]);
 #endif

@@ -71,6 +71,7 @@ class UnusedIO final : public c::IO {
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unused"); }
 	void remove(std::string_view) override { throw std::logic_error("unused"); }
 	void sync_directory() override { throw std::logic_error("unused"); }
+	void flush_device() override { throw std::logic_error("unused"); }
 };
 class ObservedResource final : public std::pmr::memory_resource {
   public:

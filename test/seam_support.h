@@ -84,6 +84,7 @@ class NoIO final : public j::IO {
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unused"); }
 	void remove(std::string_view) override { throw std::logic_error("unused"); }
 	void sync_directory() override { throw std::logic_error("unused"); }
+	void flush_device() override { throw std::logic_error("unused"); }
 };
 inline NoIO no_io;
 

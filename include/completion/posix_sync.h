@@ -57,8 +57,9 @@ private:
 };
 
 // Where PosixIO syncs: File::sync (also owner.lock's creation and each device of a batch),
-// File::sync_data (the turn barrier's SyncData), sync_directory's flush, an ordering point.
-enum class SyncSite { file, data, directory, order };
+// File::sync_data (the turn barrier's SyncData), sync_directory's flush, an ordering point, and
+// flush_device's flush.
+enum class SyncSite { file, data, directory, order, device };
 // The call a site makes after any staged fsync; `fsync` there means the staged fsync was all.
 enum class SyncCall { fsync, fdatasync, full_fsync, barrier_fsync };
 enum class SyncPlatform { macos, linux_kernel, other };
@@ -71,7 +72,8 @@ inline constexpr SyncPlatform host_sync_platform = SyncPlatform::other;
 #endif
 // The one place a flush mode becomes a call. macOS: full is F_FULLFSYNC everywhere; plain is
 // fsync, and F_BARRIERFSYNC at an ordering point. Linux: fsync, and fdatasync for sync_data, in
-// either mode. Elsewhere: fsync.
+// either mode. Elsewhere: fsync. The device site flushes whatever the mode: F_FULLFSYNC on macOS,
+// the directory fsync elsewhere.
 constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platform = host_sync_platform) noexcept {
 	switch (platform) {
 	case SyncPlatform::macos:
@@ -81,6 +83,7 @@ constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platfor
 		case SyncSite::data: return SyncCall::fsync;
 		case SyncSite::directory: return SyncCall::fsync;
 		case SyncSite::order: return SyncCall::barrier_fsync;
+		case SyncSite::device: return SyncCall::full_fsync;
 		}
 		break;
 	case SyncPlatform::linux_kernel:

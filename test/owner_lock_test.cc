@@ -544,6 +544,7 @@ struct LegacyIO final : j::IO {
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unused"); }
 	void remove(std::string_view) override { throw std::logic_error("unused"); }
 	void sync_directory() override { throw std::logic_error("unused"); }
+	void flush_device() override { throw std::logic_error("unused"); }
 };
 struct WrapperIO final : j::IO {
 	explicit WrapperIO(j::IO& inner) : inner(inner) {}
@@ -558,6 +559,7 @@ struct WrapperIO final : j::IO {
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unused"); }
 	void remove(std::string_view) override { throw std::logic_error("unused"); }
 	void sync_directory() override { throw std::logic_error("unused"); }
+	void flush_device() override { throw std::logic_error("unused"); }
 protected:
 	std::unique_ptr<j::OwnerLock> lock_owner(const j::OwnerLockOptions& options) override { return inner.acquire_owner(options); }
 };

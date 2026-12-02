@@ -82,6 +82,7 @@ class Bare final : public j::IO {
 	void replace(std::string_view, std::string_view) override {}
 	void remove(std::string_view) override {}
 	void sync_directory() override {}
+	void flush_device() override {}
 };
 
 // The signatures F8 states.

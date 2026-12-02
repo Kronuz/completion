@@ -286,6 +286,16 @@ public:
 		do { result = sync_calls_.issue(call, owner >= 0 ? owner : directory_); } while (result < 0 && errno == EINTR);
 		if (result < 0) { detail::system_failure("durably sync journal file"); }
 	}
+	// The device's write cache, flushed now in either mode (sync_call's device row): through the
+	// owner file while one is held, else the directory, on macOS; the directory fsync elsewhere.
+	void flush_device() override {
+		const SyncCall call = sync_call(SyncSite::device, sync_calls_.mode);
+		const int owner = owner_fd_.load();
+		const int fd = call == SyncCall::fsync || owner < 0 ? directory_ : owner;
+		int result;
+		do { result = sync_calls_.issue(call, fd); } while (result < 0 && errno == EINTR);
+		if (result < 0) { detail::system_failure("flush journal device"); }
+	}
 
 private:
 	void reseam(const detail::SyncSeam& seam) { sync_calls_.seam = detail::intern_sync_seam(seam); }

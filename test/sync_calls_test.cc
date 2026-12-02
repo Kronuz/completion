@@ -140,6 +140,9 @@ void plain_protocol(const std::filesystem::path& base) {
 	// The directory alone is still ordered.
 	expect(run([&] { f.io->order_files_and_directory({}); }), {"fsync:" + f.dir(), "barrier"}, "a directory-only ordering point");
 	expect(run([&] { f.io->sync_directory(); }), {"fsync:" + f.dir()}, "sync_directory fsyncs the directory alone");
+	// The device flush is a full flush even here, with the owner file held.
+	expect(run([&] { f.io->flush_device(); }), {"full"}, "flush_device is one full flush in plain mode");
+	check(full_target == "owner.lock", "plain flush_device flushes through the owner file while it is held");
 	// Durable batches are their fsyncs and never barrier.
 	expect(run([&] { f.io->sync_files_and_directory(f.all); }), stage, "sync_files_and_directory fsyncs the files and the directory");
 	expect(run([&] { f.io->sync_files_and_directory({}); }), {"fsync:" + f.dir()}, "an empty durable batch syncs the directory");
@@ -162,6 +165,7 @@ void full_protocol(const std::filesystem::path& base) {
 	expect(run([&] { f.io->order_files_and_directory(f.all); }), cat(stage, {"full"}), "an ordering point is one full flush");
 	expect(run([&] { f.io->order_files_and_directory({}); }), {"fsync:" + f.dir(), "full"}, "a directory alone is ordered in full");
 	expect(run([&] { f.io->sync_directory(); }), {"fsync:" + f.dir(), "full"}, "sync_directory fsyncs the directory then flushes in full");
+	expect(run([&] { f.io->flush_device(); }), {"full"}, "flush_device is one full flush in full mode");
 	expect(run([&] { f.io->sync_files_and_directory(f.all); }), cat(stage, {"full"}), "sync_files_and_directory is one full flush");
 	expect(run([&] { f.io->sync_files_and_directory({}); }), {"fsync:" + f.dir(), "full"}, "an empty durable batch syncs the directory");
 	expect(run([&] { f.io->sync_files(f.all); }), {"fsync:a", "fsync:b", "fsync:c", "full"}, "sync_files is one full flush");
@@ -186,6 +190,7 @@ void full_refusal(const std::filesystem::path& base) {
 		{"sync_files_and_directory", [&] { f.io->sync_files_and_directory(f.all); }},
 		{"order_files_and_directory", [&] { f.io->order_files_and_directory(f.all); }},
 		{"sync_directory", [&] { f.io->sync_directory(); }},
+		{"flush_device", [&] { f.io->flush_device(); }},
 	};
 	for (int error : {ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, EIO}) {
 		full_error = error;
@@ -208,6 +213,19 @@ void full_refusal(const std::filesystem::path& base) {
 	}
 }
 
+// flush_device reports a failed flush as sync_directory does, in plain mode too, and never settles for an fsync.
+void flush_device_refusal(const std::filesystem::path& base) {
+	Fixture f(base / "device-refusal", {.flush_mode = j::FlushMode::plain});
+	for (int error : {ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, EIO}) {
+		full_error = error;
+		bool threw = false;
+		calls.clear();
+		try { f.io->flush_device(); } catch (const std::system_error& e) { threw = e.code() == std::error_code(error, std::generic_category()); }
+		check(threw && calls == Log{"full"}, "a failed flush_device fails with the full flush's errno and issues nothing after it");
+	}
+	full_error = 0;
+}
+
 // The publication's flush goes through the owner file while one is held, and through the directory otherwise.
 void flush_target(const std::filesystem::path& base) {
 	Fixture f(base / "flush-target", {.flush_mode = j::FlushMode::full});
@@ -216,6 +234,8 @@ void flush_target(const std::filesystem::path& base) {
 	f.owner.reset();
 	run([&] { f.io->sync_directory(); });
 	check(full_target == f.dir(), "sync_directory flushes through the directory once the owner file is released");
+	run([&] { f.io->flush_device(); });
+	check(full_target == f.dir(), "flush_device flushes through the directory once the owner file is released");
 }
 
 void errno_rule(const std::filesystem::path& base) {
@@ -414,6 +434,7 @@ int main(int argc, char **argv) {
 	plain_protocol(base);
 	full_protocol(base);
 	full_refusal(base);
+	flush_device_refusal(base);
 	flush_target(base);
 	errno_rule(base);
 	std::cout << "sync_calls: ok\n";
@@ -468,6 +489,7 @@ std::vector<std::string> sequence(const std::filesystem::path& base, j::FlushMod
 	io.sync_directory();
 	files[0]->sync();
 	files[0]->sync_data();
+	io.flush_device();
 	return calls;
 }
 }
@@ -480,13 +502,14 @@ int main(int argc, char **argv) {
 	std::filesystem::remove_all(base);
 	const auto plain = sequence(base, j::FlushMode::plain, "plain");
 	const auto full = sequence(base, j::FlushMode::full, "full");
-	// owner.lock; ordered = durable (a, b, c, dir); sync_files (a, b, c); dir; dir; File::sync; File::sync_data.
+	// owner.lock; ordered = durable (a, b, c, dir); sync_files (a, b, c); dir; dir; File::sync; File::sync_data;
+	// flush_device (the directory fsync).
 #ifdef __linux__
 	const std::vector<std::string> want{"fsync:owner.lock", "fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:a", "fsync:b", "fsync:c", "fsync:dir",
-		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fdatasync:a"};
+		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fdatasync:a", "fsync:dir"};
 #else
 	const std::vector<std::string> want{"fsync:owner.lock", "fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:a", "fsync:b", "fsync:c", "fsync:dir",
-		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fsync:a"};
+		"fsync:a", "fsync:b", "fsync:c", "fsync:dir", "fsync:dir", "fsync:a", "fsync:a", "fsync:dir"};
 #endif
 	if (plain != want || full != want || warnings != 0) {
 		std::cerr << "failed: both modes make the committed calls and never warn\n  plain:";

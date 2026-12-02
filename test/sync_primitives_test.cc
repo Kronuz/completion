@@ -311,10 +311,10 @@ void table_rows() {
 	using Call = kronuz::journal::SyncCall;
 	using Platform = kronuz::journal::SyncPlatform;
 	const auto full = c::FlushMode::full, plain = c::FlushMode::plain;
-	for (auto site : {Site::file, Site::data, Site::directory, Site::order}) {
+	for (auto site : {Site::file, Site::data, Site::directory, Site::order, Site::device}) {
 		check(sync_call(site, full, Platform::macos) == Call::full_fsync, "macOS full is F_FULLFSYNC at every site");
-		check(sync_call(site, plain, Platform::macos) == (site == Site::order ? Call::barrier_fsync : Call::fsync),
-			"macOS plain is fsync, and F_BARRIERFSYNC at an ordering point");
+		check(sync_call(site, plain, Platform::macos) == (site == Site::order ? Call::barrier_fsync : site == Site::device ? Call::full_fsync : Call::fsync),
+			"macOS plain is fsync, F_BARRIERFSYNC at an ordering point, and F_FULLFSYNC for the device flush");
 		for (auto mode : {full, plain}) {
 			check(sync_call(site, mode, Platform::linux_kernel) == (site == Site::data ? Call::fdatasync : Call::fsync),
 				"Linux is fsync, and fdatasync for sync_data, in both modes");

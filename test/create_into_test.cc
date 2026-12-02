@@ -89,6 +89,7 @@ class FaultIO final : public c::IO {
 	void replace(std::string_view from, std::string_view to) override { backend->replace(from, to); }
 	void remove(std::string_view name) override { backend->remove(name); }
 	void sync_directory() override { backend->sync_directory(); }
+	void flush_device() override { backend->flush_device(); }
 	bool supported = true, before = false, after = false;
 	c::ManagedCapabilities managed_capabilities() const noexcept override {
 		c::ManagedCapabilities caps;
