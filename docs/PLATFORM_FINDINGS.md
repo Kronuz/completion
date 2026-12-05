@@ -114,8 +114,9 @@ an internal Apple SSD (`docs/mechanisms/barriers.md`).
 
 **Where the barrier warns.** On macOS x86_64 (Darwin 24.6, a T2 Mac), IOKit reports the internal drive as
 `APPLE SSD AP1024M`, "Physical Interconnect" `PCI-Express`, "Physical Interconnect Location" `Internal`, on the
-`IONVMeBlockStorageDevice` above the APFS volume's media; a disk image's device reports `Disk Image`, `Virtual
-Interface`, `File`. `F_BARRIERFSYNC` returns success on disk images formatted APFS, HFS+, exFAT and FAT32: none
+`IONVMeBlockStorageDevice` above the APFS volume's media. On macOS arm64 (Darwin 25, an M4 Pro) it reports
+`APPLE SSD AP1024Z`, `Apple Fabric`, `Internal`, which the classifier reads as an internal Apple SSD. A disk image's
+device reports `Disk Image`, `Virtual Interface`, `File` on both. `F_BARRIERFSYNC` returns success on disk images formatted APFS, HFS+, exFAT and FAT32: none
 returns `ENOTTY`, so the full-flush fallback never runs there and the barrier warns. The system and data volumes of
 an APFS volume group report the same `st_dev` (`/` and `/System/Volumes/Data` both read 16777220 here), so they
 warn as one volume. `test/sync_calls_test.cc` with `COMPLETION_EXPECT_STORAGE=apple` (the internal SSD) or `other`
