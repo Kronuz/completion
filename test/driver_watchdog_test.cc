@@ -202,8 +202,8 @@ int main(int argc, char **argv) {
 		// Each write is held past the driver's poll after submit, so only a deadline poll reaps it.
 		check(polls >= 2 * writes, "every write is reaped by a watchdog poll, after the one at submit");
 		// The 1 ms deadline reaps 1.8-2.5 ms after the file call on a quiet host (one wheel tick plus the
-		// loop's wake; 95 ms once on a loaded one); 200 ms leaves room and fails a 250 ms watchdog.
-		check(slowest.reap_ms < 200, "a lost wake costs about the watchdog's period, not a stall");
+		// loop's wake; at most 6.4 ms over 300 loaded runs); 100 ms leaves room and fails a 250 ms watchdog.
+		check(slowest.reap_ms < 100, "a lost wake costs about the watchdog's period, not a stall");
 	} catch (const std::exception &error) {
 		std::cerr << "driver_watchdog: " << error.what() << '\n';
 		over = true;

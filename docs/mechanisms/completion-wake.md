@@ -44,7 +44,7 @@ counted in `CompletionStats::notification_errors`) leaves the result in place fo
 - `test/driver_watchdog_test.cc` (CTest `completion_driver_watchdog`): every wake lost (the driver
   watches a descriptor nothing writes); each write is held in the file until the driver's first
   poll, then reaped by a deadline poll (polls >= 2 x writes), by value, the slowest file-call-end
-  to reap under 200 ms.
+  to reap under 100 ms.
 - `test/completion_stress_test.cc` (CTest `completion_stress`): concurrent operations of writes,
   reads and syncs through the driver while another thread cancels some; every submitted primitive
   completes exactly once. CI runs it under TSan.
