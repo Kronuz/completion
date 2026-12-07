@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <concepts>
 #include <fcntl.h>
 #include <optional>
 #include <unistd.h>
@@ -283,6 +284,7 @@ class AsioCompletionDriver : public std::enable_shared_from_this<AsioCompletionD
 			if (!queue_->submit(operation)) {
 				throw std::logic_error("reserved completion queue is busy");
 			}
+			bool spun = false;
 			for (;;) {
 				if (auto result = queue_->poll()) {
 					auto latency = metrics_ ? elapsed_ns(submitted) : 0;
@@ -304,6 +306,13 @@ class AsioCompletionDriver : public std::enable_shared_from_this<AsioCompletionD
 						histogram.observe(latency);
 					}
 					break;
+				}
+				// A queue that offers it spins once on the result before the descriptor wait.
+				if constexpr (requires(Queue &queue) { { queue.spin_until_ready() } -> std::same_as<bool>; }) {
+					if (!spun) {
+						spun = true;
+						if (queue_->spin_until_ready()) { continue; }
+					}
 				}
 				// The descriptor wakes the wait when the primitive finishes; a 1 ms deadline on the
 				// scheduler's wheel bounds it, a watchdog against a lost wake.

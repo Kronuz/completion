@@ -5,7 +5,7 @@
 
 // Single-write latency through each completion engine (docs/PLATFORM_FINDINGS.md, "Completion wake").
 //
-// write_latency_probe DIR [TRIALS=6] [WRITES=500] [GAP_US=500] [BYTES=4096] [ARMS=all]
+// write_latency_probe DIR [TRIALS=6] [WRITES=500] [GAP_US=500] [BYTES=4096] [ARMS=all] [SPIN_US=] [IDLE_MS=0]
 //
 // One write is one operation of one Write primitive, awaited by a task, with GAP_US idle between
 // writes (the loop sleeps, as a server's does between requests). Arms, interleaved per trial and
@@ -15,6 +15,10 @@
 //   driver           AsioCompletionDriver<NativeCompletionQueue> on a PosixIO file
 //   worker           the same driver on a wrapped file, which the BSD queue's fallback worker runs
 //   handoff          (kqueue hosts) the worker path's floor: a semaphore to a thread, EVFILT_USER back
+// SPIN_US (kqueue hosts), a comma list of budgets B, adds the worker arm's A/A twin worker-aa and, per
+// B, loop-B, worker-B and both-B: the worker arm with CompletionSpin's loop, worker or both at B us.
+// ARMS is "all" or a comma list of arm names. Each run's CPU time (getrusage, every thread) is read
+// over the timed writes and, after IDLE_MS of the loop asleep (5 ms after the last write), per second.
 // Each write is stamped where it passes: start, submitted() (the queue took it), the file call's
 // start and end (wrapped files only), complete() (the loop reaped it), and the return to the task.
 #include "completion/asio_completion.h"
@@ -24,6 +28,8 @@
 #include "probe.h"
 #include <atomic>
 #include <cstring>
+#include <sstream>
+#include <sys/resource.h>
 #include <semaphore>
 #include <thread>
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -106,26 +112,42 @@ struct Config {
 	std::filesystem::path dir;
 	int writes, warmup = 50;
 	std::chrono::microseconds gap;
+	std::chrono::milliseconds idle{0};
 	std::string bytes;
 };
 
-enum class Arm { inline_blocking, inline_loop, driver, worker, handoff };
-const char *name(Arm arm) {
-	switch (arm) {
-	case Arm::inline_blocking: return "inline-blocking";
-	case Arm::inline_loop: return "inline-loop";
-	case Arm::driver: return "driver";
-	case Arm::worker: return "worker";
-	case Arm::handoff: return "handoff";
+enum class Kind { inline_blocking, inline_loop, driver, worker, handoff };
+struct Spin {
+	std::chrono::nanoseconds loop{0}, worker{0};
+};
+struct Arm {
+	Kind kind;
+	std::string name;
+	Spin spin{};
+};
+
+// The process's CPU time (every thread) and voluntary context switches.
+struct Usage {
+	double cpu_us = 0, switches = 0;
+	static Usage now() {
+		rusage r{};
+		::getrusage(RUSAGE_SELF, &r);
+		auto time = [](const timeval &t) { return static_cast<double>(t.tv_sec) * 1e6 + static_cast<double>(t.tv_usec); };
+		return {time(r.ru_utime) + time(r.ru_stime), static_cast<double>(r.ru_nvcsw)};
 	}
-	return "?";
-}
+};
+// One run's CPU: per timed write, and per second of the loop idle (-1 when not measured).
+struct Cost {
+	double cpu_per_write = -1, switches_per_write = -1, idle_cpu_per_s = -1;
+};
 
 // Runs `count` writes through `run(op)` on the current scheduler, recording all after the warm-up.
 template <class Run>
 task::task<void> writes(const Config &config, j::IO &io, std::shared_ptr<j::File> file, StampedFile *stamped, Run run,
-						std::vector<Sample> &samples) {
+						std::vector<Sample> &samples, Cost &cost) {
+	Usage timed{};
 	for (int i = 0; i < config.warmup + config.writes; ++i) {
+		if (i == config.warmup) { timed = Usage::now(); }
 		co_await task::sleep_for(config.gap);
 		auto op = std::make_shared<Write>(io, file, config.bytes, static_cast<std::uint64_t>(i) * config.bytes.size());
 		const auto start = Clock::now();
@@ -137,11 +159,24 @@ task::task<void> writes(const Config &config, j::IO &io, std::shared_ptr<j::File
 		samples.push_back({us(start, op->submitted_at), stamped ? us(start, stamped->io_start) : -1,
 						   stamped ? us(start, stamped->io_end) : -1, us(start, op->completed_at), us(start, end)});
 	}
+	const auto after = Usage::now();
+	cost.cpu_per_write = (after.cpu_us - timed.cpu_us) / config.writes;
+	cost.switches_per_write = (after.switches - timed.switches) / config.writes;
+	if (config.idle.count() > 0) {
+		co_await task::sleep_for(std::chrono::milliseconds(5));  // past any spin the last write left
+		const auto idle = Usage::now();
+		const auto began = Clock::now();
+		co_await task::sleep_for(config.idle);
+		const auto seconds = probe::since_ms(began) / 1000.0;
+		cost.idle_cpu_per_s = (Usage::now().cpu_us - idle.cpu_us) / seconds;
+	}
 }
 
 struct Trial {
 	std::vector<Sample> samples;
 	j::CompletionStats stats{};  // the queue's, for the driver arms
+	std::uint64_t loop_hits = 0, worker_hits = 0;  // writes each spin caught (warm-up included)
+	Cost cost;
 };
 
 // The floor under the worker path, with no scheduler and no driver: a thread blocked on a
@@ -192,13 +227,13 @@ void handoff([[maybe_unused]] const Config &config, [[maybe_unused]] j::IO &io, 
 #endif
 }
 
-Trial run_arm(const Config &config, Arm arm, int index) {
+Trial run_arm(const Config &config, const Arm &arm, int index) {
 	probe::ScratchDirectory scratch(config.dir);
 	j::PosixIO io(scratch.path(), j::PosixIOOptions{.flush_mode = j::FlushMode::plain});
 	std::shared_ptr<j::File> posix = io.create_exclusive("w" + std::to_string(index));
 	std::shared_ptr<StampedFile> stamped;
 	std::shared_ptr<j::File> file = posix;
-	if (arm != Arm::driver) {
+	if (arm.kind != Kind::driver) {
 		stamped = std::make_shared<StampedFile>(posix);
 		file = stamped;
 	}
@@ -206,35 +241,46 @@ Trial run_arm(const Config &config, Arm arm, int index) {
 	std::exception_ptr failure;
 	bool finished = false;
 	auto done = [&](std::exception_ptr error) { failure = error; finished = true; };
-	if (arm == Arm::handoff) {
+	if (arm.kind == Kind::handoff) {
 		handoff(config, io, *stamped, trial.samples);
 		finished = true;
-	} else if (arm == Arm::inline_blocking) {
+	} else if (arm.kind == Kind::inline_blocking) {
 		task::blocking_scheduler scheduler;
 		j::InlineCompletion engine;
 		task::spawn(task::scheduler_ref::of(scheduler),
-					writes(config, io, file, stamped.get(), [&](auto op) { return engine.run(op); }, trial.samples), done);
+					writes(config, io, file, stamped.get(), [&](auto op) { return engine.run(op); }, trial.samples, trial.cost),
+					done);
 		scheduler.drive([&] { return finished; });
 	} else {
 		asio::io_context context;
 		task::asio_scheduler scheduler{context.get_executor()};
-		if (arm == Arm::inline_loop) {
+		if (arm.kind == Kind::inline_loop) {
 			j::InlineCompletion engine;
 			task::spawn(task::scheduler_ref::of(scheduler),
-						writes(config, io, file, stamped.get(), [&](auto op) { return engine.run(op); }, trial.samples), done);
+						writes(config, io, file, stamped.get(), [&](auto op) { return engine.run(op); }, trial.samples, trial.cost),
+						done);
 			context.run();
 		} else {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+			auto queue = std::make_shared<j::NativeCompletionQueue>(j::CompletionSpin{arm.spin.loop, arm.spin.worker});
+#else
 			auto queue = std::make_shared<j::NativeCompletionQueue>();
+#endif
 			auto driver = std::make_shared<j::AsioCompletionDriver<j::NativeCompletionQueue>>(scheduler, queue);
 			task::spawn(task::scheduler_ref::of(scheduler),
-						writes(config, io, file, stamped.get(), [&](auto op) { return driver->run(op); }, trial.samples), done);
+						writes(config, io, file, stamped.get(), [&](auto op) { return driver->run(op); }, trial.samples, trial.cost),
+						done);
 			context.run();
 			trial.stats = queue->stats();
+#if defined(__APPLE__) || defined(__FreeBSD__)
+			trial.loop_hits = queue->loop_spin_hits();
+			trial.worker_hits = queue->worker_spin_hits();
+#endif
 		}
 	}
 	if (failure) { std::rethrow_exception(failure); }
 	if (!finished || trial.samples.size() != static_cast<std::size_t>(config.writes)) {
-		throw std::runtime_error(std::string(name(arm)) + ": run ended early");
+		throw std::runtime_error(arm.name + ": run ended early");
 	}
 	return trial;
 }
@@ -255,66 +301,109 @@ int main(int argc, char **argv) {
 		config.writes = static_cast<int>(probe::integer_argument(argc, argv, 3, 500));
 		config.gap = std::chrono::microseconds(probe::integer_argument(argc, argv, 4, 500));
 		config.bytes.assign(static_cast<std::size_t>(probe::integer_argument(argc, argv, 5, 4096)), 'w');
-		std::vector<Arm> arms;
 		const std::string chosen = argc > 6 ? argv[6] : "all";
-		for (Arm arm : {Arm::inline_blocking, Arm::inline_loop, Arm::driver, Arm::worker, Arm::handoff}) {
-#if !defined(__APPLE__) && !defined(__FreeBSD__)
-			if (arm == Arm::handoff) { continue; }
-#endif
-			if (chosen == "all" || chosen.find(name(arm)) != std::string::npos) { arms.push_back(arm); }
+		const std::string spins = argc > 7 ? argv[7] : "";
+		config.idle = std::chrono::milliseconds(probe::integer_argument(argc, argv, 8, 0));
+		std::vector<Arm> all{{Kind::inline_blocking, "inline-blocking"}, {Kind::inline_loop, "inline-loop"},
+							 {Kind::driver, "driver"}, {Kind::worker, "worker"}};
+#if defined(__APPLE__) || defined(__FreeBSD__)
+		all.push_back({Kind::handoff, "handoff"});
+		if (!spins.empty()) {
+			all.push_back({Kind::worker, "worker-aa"});
+			std::stringstream list(spins);
+			for (std::string item; std::getline(list, item, ',');) {
+				const std::chrono::nanoseconds budget = std::chrono::microseconds(std::stoll(item));
+				if (budget.count() <= 0) { throw std::runtime_error("spin budget " + item); }
+				all.push_back({Kind::worker, "loop-" + item, {budget, {}}});
+				all.push_back({Kind::worker, "worker-" + item, {{}, budget}});
+				all.push_back({Kind::worker, "both-" + item, {budget, budget}});
+			}
 		}
-		if (arms.empty()) { throw std::runtime_error("no arm named " + chosen); }
-		std::printf("config: trials=%d writes=%d warmup=%d gap_us=%lld bytes=%zu arms=%s\n", trials, config.writes,
-					config.warmup, static_cast<long long>(config.gap.count()), config.bytes.size(), chosen.c_str());
-		// Per arm: each trial's p50 and p99 of the total, and each trial's median of every stage.
-		std::map<Arm, std::vector<double>> p50, p99, admit, to_io, io, wake, resume;
+#else
+		if (!spins.empty()) { throw std::runtime_error("spin arms need a kqueue host"); }
+#endif
+		std::vector<Arm> arms;
+		if (chosen == "all") {
+			arms = all;
+		} else {
+			std::stringstream list(chosen);
+			for (std::string item; std::getline(list, item, ',');) {
+				const auto found = std::find_if(all.begin(), all.end(), [&](const Arm &arm) { return arm.name == item; });
+				if (found == all.end()) { throw std::runtime_error("no arm named " + item); }
+				arms.push_back(*found);
+			}
+		}
+		if (arms.empty()) { throw std::runtime_error("no arms"); }
+		std::printf("config: trials=%d writes=%d warmup=%d gap_us=%lld bytes=%zu idle_ms=%lld arms=%s spin_us=%s\n", trials,
+					config.writes, config.warmup, static_cast<long long>(config.gap.count()), config.bytes.size(),
+					static_cast<long long>(config.idle.count()), chosen.c_str(), spins.c_str());
+		for (const auto &arm : arms) {
+			std::printf("arm %-15s spin loop %lld ns worker %lld ns\n", arm.name.c_str(),
+						static_cast<long long>(arm.spin.loop.count()), static_cast<long long>(arm.spin.worker.count()));
+		}
+		// Per arm: each trial's p50 and p99 of the total, each stage's median, and its CPU.
+		const auto n = arms.size();
+		std::vector<std::vector<double>> p50(n), p99(n), admit(n), to_io(n), io(n), wake(n), resume(n), cpu(n), idle(n);
 		const auto setup = Clock::now();
 		for (int t = 0; t < trials; ++t) {
-			std::vector<Arm> order = arms;
-			if (t % 2) { std::reverse(order.begin(), order.end()); }
-			for (Arm arm : order) {
+			std::vector<std::size_t> order(n);
+			for (std::size_t a = 0; a < n; ++a) { order[a] = t % 2 ? n - 1 - a : a; }
+			for (std::size_t a : order) {
+				const auto &arm = arms[a];
 				const auto began = Clock::now();
 				auto trial = run_arm(config, arm, t);
 				auto totals = column(trial.samples, [](const Sample &s) { return s.total; });
-				p50[arm].push_back(probe::quantile(totals, 0.5));
-				p99[arm].push_back(probe::quantile(totals, 0.99));
-				admit[arm].push_back(median(column(trial.samples, [](const Sample &s) { return s.submitted; })));
-				resume[arm].push_back(median(column(trial.samples, [](const Sample &s) { return s.total - s.completed; })));
+				p50[a].push_back(probe::quantile(totals, 0.5));
+				p99[a].push_back(probe::quantile(totals, 0.99));
+				admit[a].push_back(median(column(trial.samples, [](const Sample &s) { return s.submitted; })));
+				resume[a].push_back(median(column(trial.samples, [](const Sample &s) { return s.total - s.completed; })));
 				const bool stamped = trial.samples.front().io_start >= 0;
-				to_io[arm].push_back(stamped ? median(column(trial.samples, [](const Sample &s) { return s.io_start - s.submitted; })) : -1);
-				io[arm].push_back(stamped ? median(column(trial.samples, [](const Sample &s) { return s.io_end - s.io_start; })) : -1);
-				wake[arm].push_back(median(column(trial.samples, stamped ? +[](const Sample &s) { return s.completed - s.io_end; }
+				to_io[a].push_back(stamped ? median(column(trial.samples, [](const Sample &s) { return s.io_start - s.submitted; })) : -1);
+				io[a].push_back(stamped ? median(column(trial.samples, [](const Sample &s) { return s.io_end - s.io_start; })) : -1);
+				wake[a].push_back(median(column(trial.samples, stamped ? +[](const Sample &s) { return s.completed - s.io_end; }
 																		: +[](const Sample &s) { return s.completed - s.submitted; })));
+				cpu[a].push_back(trial.cost.cpu_per_write);
+				idle[a].push_back(trial.cost.idle_cpu_per_s);
 				// The arm ran as named: a driver arm's writes went where the arm says.
-				if (arm == Arm::driver || arm == Arm::worker) {
+				if (arm.kind == Kind::driver || arm.kind == Kind::worker) {
 					const auto native = trial.stats.native_submitted, fallback = trial.stats.fallback_submitted;
-					std::printf("trial %d %-15s queue: native %llu fallback %llu\n", t, name(arm),
-								static_cast<unsigned long long>(native), static_cast<unsigned long long>(fallback));
+					std::printf("trial %d %-15s queue: native %llu fallback %llu spin hits loop %llu worker %llu\n", t,
+								arm.name.c_str(), static_cast<unsigned long long>(native), static_cast<unsigned long long>(fallback),
+								static_cast<unsigned long long>(trial.loop_hits), static_cast<unsigned long long>(trial.worker_hits));
+					if ((arm.spin.loop.count() == 0 && trial.loop_hits) || (arm.spin.worker.count() == 0 && trial.worker_hits)) {
+						throw std::runtime_error(arm.name + ": a spin ran that the arm turned off");
+					}
 					if (native + fallback != static_cast<std::uint64_t>(config.warmup + config.writes) ||
-						(arm == Arm::worker && native != 0)) {
-						throw std::runtime_error(std::string(name(arm)) + ": writes did not take the arm's path");
+						(arm.kind == Kind::worker && native != 0)) {
+						throw std::runtime_error(arm.name + ": writes did not take the arm's path");
 					}
 				}
-				std::printf("trial %d %-15s p50 %.1f us p99 %.1f us (%.2f s)\n", t, name(arm), p50[arm].back(), p99[arm].back(),
+				std::printf("trial %d %-15s p50 %.1f us p99 %.1f us (%.2f s)\n", t, arm.name.c_str(), p50[a].back(), p99[a].back(),
 							probe::since_ms(began) / 1000.0);
+				// One machine-readable row per run, for pooling and paired deltas.
+				std::printf("row %d %s %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.1f\n", t, arm.name.c_str(), p50[a].back(),
+							p99[a].back(), admit[a].back(), to_io[a].back(), io[a].back(), wake[a].back(), resume[a].back(),
+							trial.cost.cpu_per_write, trial.cost.switches_per_write, trial.cost.idle_cpu_per_s);
 			}
 		}
 		std::printf("\nmedian over %d trials, us (min-max of the trials' values for p50 and p99)\n", trials);
-		std::printf("%-16s %22s %22s | %8s %8s %8s %8s %8s\n", "arm", "p50", "p99", "admit", "to-io", "io", "wake", "resume");
-		for (Arm arm : arms) {
+		std::printf("%-16s %22s %22s | %7s %7s %7s %7s %7s | %8s %9s\n", "arm", "p50", "p99", "admit", "to-io", "io", "wake", "resume",
+					"cpu/wr", "idle us/s");
+		for (std::size_t a = 0; a < n; ++a) {
 			auto range = [](std::vector<double> v) {
 				char text[64];
 				const auto [lo, hi] = std::minmax_element(v.begin(), v.end());
 				std::snprintf(text, sizeof text, "%.1f (%.1f-%.1f)", median(v), *lo, *hi);
 				return std::string(text);
 			};
-			std::printf("%-16s %22s %22s | %8.1f %8.1f %8.1f %8.1f %8.1f\n", name(arm), range(p50[arm]).c_str(),
-						range(p99[arm]).c_str(), median(admit[arm]), median(to_io[arm]), median(io[arm]), median(wake[arm]),
-						median(resume[arm]));
+			std::printf("%-16s %22s %22s | %7.1f %7.1f %7.1f %7.1f %7.1f | %8.1f %9.1f\n", arms[a].name.c_str(), range(p50[a]).c_str(),
+						range(p99[a]).c_str(), median(admit[a]), median(to_io[a]), median(io[a]), median(wake[a]), median(resume[a]),
+						median(cpu[a]), median(idle[a]));
 		}
 		std::printf("stages: admit = start to submitted(); to-io = submitted() to the file call; io = the file call;\n"
 					"wake = the file call's end to complete() on the loop (submitted() to complete() when unstamped, -1);\n"
-					"resume = complete() to the task's return. Whole run %.1f s.\n",
+					"resume = complete() to the task's return. cpu/wr = CPU us per timed write, every thread;\n"
+					"idle us/s = CPU us per second of the loop asleep (-1: not measured). Whole run %.1f s.\n",
 					probe::since_ms(setup) / 1000.0);
 		return 0;
 	} catch (const std::exception &error) {

@@ -31,12 +31,40 @@
 #include "posix.h"
 #include <aio.h>
 #include <atomic>
+#include <chrono>
 #include <semaphore>
 #include <sys/event.h>
 #include <thread>
 #include <utility>
 
 namespace kronuz::journal {
+
+// Bounded spins before blocking; zero blocks at once. The owner spins after a submit, before its
+// descriptor wait; the worker after a primitive, before its semaphore wait (task spin, measured
+// in docs/PLATFORM_FINDINGS.md section 10).
+struct CompletionSpin {
+	std::chrono::nanoseconds loop{0}, worker{0};
+};
+namespace detail {
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	asm volatile("yield");
+#endif
+}
+// Polls `ready` until it holds or `budget` passes.
+template <class Ready>
+bool spin_for(std::chrono::nanoseconds budget, Ready ready) noexcept {
+	if (budget <= std::chrono::nanoseconds::zero()) { return false; }
+	const auto until = std::chrono::steady_clock::now() + budget;
+	do {
+		if (ready()) { return true; }
+		cpu_relax();
+	} while (std::chrono::steady_clock::now() < until);
+	return ready();
+}
+} // namespace detail
 
 // One funded primitive and one reserved completion slot. The owning executor
 // submits and polls; the fallback worker performs IO only, never state changes.
@@ -45,7 +73,7 @@ namespace kronuz::journal {
 // kqueue (docs/PLATFORM_FINDINGS.md, "Completion wake"), and the worker's EVFILT_USER can.
 class BsdCompletionQueue {
   public:
-	BsdCompletionQueue() {
+	explicit BsdCompletionQueue(CompletionSpin spin = {}) : spin_(spin) {
 		queue_ = ::kqueue();
 		if (queue_ < 0) {
 			detail::system_failure("create IO notification queue");
@@ -85,6 +113,15 @@ class BsdCompletionQueue {
 		return result;
 	}
 	bool busy() const noexcept { return static_cast<bool>(pending_); }
+	// The owner's bounded spin on the worker's result: true when poll() will reap it.
+	bool spin_until_ready() noexcept {
+		const bool hit = fallback_pending_ && detail::spin_for(spin_.loop, [this] { return ready_.load(std::memory_order_acquire); });
+		loop_spin_hits_ += hit;
+		return hit;
+	}
+	// Primitives each spin caught before blocking: the owner's (owner only) and the worker's.
+	std::uint64_t loop_spin_hits() const noexcept { return loop_spin_hits_; }
+	std::uint64_t worker_spin_hits() const noexcept { return worker_spin_hits_.load(std::memory_order_relaxed); }
 	bool submit(const std::shared_ptr<IOOperation> &operation) {
 		if (pending_) {
 			return false;
@@ -215,7 +252,11 @@ class BsdCompletionQueue {
 	}
 	void fallback_loop() noexcept {
 		for (;;) {
-			work_.acquire();
+			if (detail::spin_for(spin_.worker, [this] { return work_.try_acquire(); })) {
+				worker_spin_hits_.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				work_.acquire();
+			}
 			if (stop_) {
 				return;
 			}
@@ -230,12 +271,14 @@ class BsdCompletionQueue {
 			}
 		}
 	}
+	CompletionSpin spin_;
 	int queue_ = -1;
 	std::thread worker_;
 	std::binary_semaphore work_{0};
 	bool stop_ = false, native_pending_ = false, fallback_pending_ = false;
 	std::atomic<bool> ready_{false};
-	std::atomic<std::uint64_t> wake_errors_{0};
+	std::atomic<std::uint64_t> wake_errors_{0}, worker_spin_hits_{0};
+	std::uint64_t loop_spin_hits_ = 0;
 	std::shared_ptr<IOOperation> pending_;
 	MutationRequest request_;
 	MutationCompletion result_;
