@@ -28,7 +28,7 @@ What is durable after each call of one commit, on any storage:
 4. **IOKit, loaded at run time.** `detail::AppleRegistry` loads IOKit and CoreFoundation with `dlopen` at the first classification, so consumers link nothing more. It matches the BSD name of a `/dev/disk...` mount (`IOBSDNameMatching`), walks every ancestor in the service plane, and reads each entry that carries "Device Characteristics". The volume is an Apple SSD when there is at least one such entry and each has a "Product Name" starting with `APPLE SSD ` and a "Physical Interconnect Location" of `Internal`. Anything else warns: another drive, a disk image, a Fusion set with one non-Apple member, a mount that is not a disk (SMB, NFS, devfs), or IOKit not loading. The first classification in a process costs about 4 to 5 ms on the ordering call's thread: it loads about 260 images (44 to 304 measured) and starts CoreFoundation and the Objective-C runtime if the process had neither. It happens only with a callback set; a host that forks without exec after its first commit inherits that state.
 5. **The callback runs on the ordering call's thread**, after the barrier and before the caller's rename. It is a plain function, `PosixIOOptions::barrier_warning`, called with `barrier_warning_context` and a `BarrierWarning` (a function pointer keeps `PosixIOOptions` a literal type, as `constexpr` options in strata's and completion's tests need): the volume's `st_dev`, its mount point, its source and the storage found (`"Disk Image (Virtual Interface, File)"`). If it throws, the ordering call fails with that exception (the caller then does not rename), the claim is released and this backend's check is reset. The volume is claimed again at the next barrier of any backend that has not yet noted it, this one included; a backend that found the volume claimed during the failed attempt does not check again, so the volume still warns once. A warning is delivered once: a callback that returned.
 
-On this host's internal SSD the classification reads `APPLE SSD AP1024M (PCI-Express, Internal)` and nothing warns; on APFS, HFS+, exFAT and FAT32 disk images it reads `Disk Image (Virtual Interface, File)` and the first barrier warns (`PLATFORM_FINDINGS.md`, "Where the barrier warns").
+On an x86_64 Mac's internal SSD the classification reads `APPLE SSD AP1024M (PCI-Express, Internal)` and on an Apple Silicon Mac's `APPLE SSD AP1024Z (Apple Fabric, Internal)`, and nothing warns; on APFS, HFS+, exFAT and FAT32 disk images it reads `Disk Image (Virtual Interface, File)` and the first barrier warns (`PLATFORM_FINDINGS.md`, "Where the barrier warns").
 
 ## Full mode
 
@@ -46,7 +46,7 @@ On this host's internal SSD the classification reads `APPLE SSD AP1024M (PCI-Exp
 - "Once per process" is per copy of the header's inline state: two shared libraries that each compile `posix.h` with hidden visibility warn once each.
 - A volume is keyed by `st_dev`. The system and data volumes of an APFS volume group report the same `st_dev` and warn as one. A device number reused by a later mount in the same process is not classified again.
 - The rule trusts IOKit's product name and location. An Apple SSD in an external enclosure warns (location `External`); a non-Apple drive reporting itself as `APPLE SSD` and `Internal` would not.
-- Not measured: power loss on any of this storage; macOS arm64 internal storage's IOKit keys (expected `APPLE SSD` and `Internal`; a mismatch warns on every Apple Silicon Mac, costing noise, not safety).
+- Not measured: power loss on any of this storage.
 
 ## Code
 
