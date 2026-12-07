@@ -338,7 +338,7 @@ Jobs: before 261202-063629-aaf8a5, 261202-110245-1b1cec, 261202-110249-7989a1,
 261202-110253-a1db12; after 261202-063617-c450ab, 261202-110247-7ad8a9, 261202-110251-81166d,
 261202-110255-c1f664. Before, the driver's p50 was bimodal: a write that finished before the
 driver's first poll after submitting it was reaped at once, the rest at the 1 ms timer. One run
-caught most writes early (p50 39-88 us), three caught few (p50 1306-1386 us); every run's p99
+caught most writes early (p50 39-88 us), three caught few (p50 1197-1386 us); every run's p99
 was 1.28-1.58 ms. After, every write wakes the loop as it finishes: the driver's p99 falls by
 about 10x and its p50 by 20x against the bimodal before.
 
