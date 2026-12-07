@@ -359,5 +359,43 @@ loop's from `kevent` (about 12 us), are the floor: paired by trial, the floor si
 15.4 us above inline. The driver adds about 2 us over the floor in those two stages (its own
 wait cost 20 us more in the reap before the deadline replaced the operation group), and the
 driver on a `PosixIO` file matches it on the worker-only file within 1.6 us (paired median).
-Spinning the loop or the worker would remove the two wakes at the cost of a core; this library
-does not. At Xapiand's scale, a 0.93 ms write, the residue is about 2.5% of p50.
+At Xapiand's scale, a 0.93 ms write, the residue is about 2.5% of p50.
+
+**Bounded spins.** `CompletionSpin{loop, worker}` (off by default) lets the owner spin on the
+worker's result for `loop` before its descriptor wait, once per primitive, and the worker spin
+on its semaphore for `worker` before blocking. The probe's spin arms (`SPIN_US`) run the
+worker-only file with them, beside its A/A twin; strict, macOS 15.8 x86_64, 24 trials x 500
+writes, at completion:7a2897d. Gap is the paired median of the trial's p50 or p99 over
+`InlineCompletion` on the loop; vs none is the paired p50 against no spin (q25..q75); catch is
+the share of primitives a spin reaped; CPU is getrusage over every thread, us per write and us
+per second of the loop asleep:
+
+| 500 us between writes (261206-224332-470f32) | p50 gap | p99 gap | p50 vs none | catch | CPU/write | idle CPU/s |
+|---|---|---|---|---|---|---|
+| no spin | +23.2 | +61.5 | - | - | 115.5 | 174 |
+| no spin, A/A twin | +23.2 | +68.4 | -1.7 (-7.7..+3.6) | - | 113.9 | 176 |
+| loop 20 us | +21.0 | +64.5 | -1.4 (-8.6..+7.5) | 36% | 121.7 | 216 |
+| loop 50 us | +19.7 | +57.2 | -6.4 (-9.1..-1.2) | 61% | 120.2 | 203 |
+| loop 100 us | +17.7 | +56.1 | -6.2 (-16.0..+4.2) | 81% | 124.2 | 191 |
+| worker 50 us | +25.6 | +106.4 | +0.2 (-18.6..+17.3) | 0% | 165.4 | 178 |
+| both 50 us | +23.9 | +91.0 | -6.7 (-17.7..+8.8) | 63% / 0% | 176.2 | 191 |
+
+| back to back (261206-224338-4276cb) | p50 gap | p99 gap | p50 vs none | catch | CPU/write | idle CPU/s |
+|---|---|---|---|---|---|---|
+| no spin | +14.7 | +34.7 | - | - | 44.9 | 208 |
+| no spin, A/A twin | +15.3 | +27.1 | +0.3 (-1.7..+4.0) | - | 43.6 | 196 |
+| loop 50 us | +3.4 | +32.1 | -13.0 (-14.9..-8.1) | 85% | 28.2 | 229 |
+| worker 50 us | +6.7 | +47.0 | -9.1 (-10.9..-4.8) | 97% | 36.0 | 205 |
+| both 50 us | +1.7 | +11.4 | -13.3 (-15.3..-8.4) | 77% / 100% | 25.9 | 191 |
+
+`InlineCompletion` on the loop: 64.5 / 14.7 CPU us per write, 228 / 183 idle. No spin costs idle
+CPU: each is bounded and starts only after a submit or a primitive, and every arm's idle second
+sits in the same 174-229 us band as inline's. With 500 us between writes no spin closes the
+gap: the worker's semaphore wake (about 9 us) is past any worker spin by then, and an owner spin
+that catches the result still pays the reap (wake stage 13.3 -> 7.5 us at 50 us); its best,
+loop 50 us, sits at the edge of the A/A band. A worker spin there is pure cost (+39 us CPU per
+write, p99 +33 us). Back to back, as the primitives of one operation run, the spins catch nearly
+every primitive: the owner's spin cuts the p50 gap from 15 to 3 us and saves 16 us of CPU per write (fewer kernel
+wakes), and both spins bring p50 within 2 us of inline. A loop spin also holds the loop's other
+work up to its budget on each primitive, and spends its whole budget on a long one (a sync).
+At Xapiand's 0.93 ms write, loop 50 us is worth about 6 us (0.7%) per isolated write.
