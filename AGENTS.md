@@ -15,7 +15,7 @@ include/completion/
   completion.h          Shared completion values and statistics.
   native_completion.h   Selects the platform queue.
   linux_completion.h    LinuxCompletionQueue: io_uring.
-  bsd_completion.h      BsdCompletionQueue: POSIX AIO (FreeBSD kqueue, macOS polled).
+  bsd_completion.h      BsdCompletionQueue: POSIX AIO with kqueue notification on FreeBSD; the worker on macOS.
   asio_completion.h     The optional task::task driver (completion::asio): one slot, Turn lane ahead of Bulk.
   seam.h                completion_ref, InlineCompletion, HeldCompletion (completion::task, task.hh only).
   image.h               ImagePreparation and ImagePublication jobs.

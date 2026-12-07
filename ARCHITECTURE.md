@@ -1,6 +1,6 @@
 # Architecture
 
-`completion` is a protocol-independent, header-only C++20 I/O module: trusted-directory POSIX file operations, owned primitive requests with authentic results, and native completion queues: io_uring on Linux, and POSIX AIO on FreeBSD (kqueue notification) and macOS (polled), each with a bounded fallback worker for operations the kernel cannot run asynchronously. Measurements and qualification records are in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md); [docs/PLATFORM_FINDINGS.md](docs/PLATFORM_FINDINGS.md) records what durability costs on each platform.
+`completion` is a protocol-independent, header-only C++20 I/O module: trusted-directory POSIX file operations, owned primitive requests with authentic results, and native completion queues: io_uring on Linux, and POSIX AIO on FreeBSD (kqueue notification), each with a bounded fallback worker for operations the kernel cannot run asynchronously. On macOS the BSD queue runs every primitive on its worker, since its AIO cannot notify a kqueue; the worker wakes the kqueue with `EVFILT_USER`. `AsioCompletionDriver` waits on the queue's notification descriptor, bounded by a 1 ms deadline against a lost wake ([docs/mechanisms/completion-wake.md](docs/mechanisms/completion-wake.md)). Measurements and qualification records are in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md); [docs/PLATFORM_FINDINGS.md](docs/PLATFORM_FINDINGS.md) records what durability costs on each platform.
 
 ## The contract
 

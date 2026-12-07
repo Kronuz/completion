@@ -6,7 +6,9 @@ A native queue has one notification descriptor (`notification_descriptor()`). A 
 it alone reaps every primitive the moment it finishes: each finished primitive makes it readable,
 and the first `poll()` after that returns the completion. `AsioCompletionDriver` waits on a
 duplicate of it with one `async_wait`, bounded by a 1 ms `task::deadline` on the scheduler's timer
-wheel: a watchdog against a lost wake, which fires one wheel tick (1 ms) late at most. The wake
+wheel: a watchdog against a lost wake. It fires one wheel tick plus the loop's wake late: with
+every wake lost, a write is reaped 1.8-2.5 ms after its file call ends (macOS x86_64, job
+261202-045807-c2959a). The wake
 ends the wait at once; the deadline is disarmed when the wait returns, with no Asio timer or
 operation group to cancel and reap, so the coroutine resumes in the handler that saw the wake.
 If the descriptor's wait fails, the driver polls every 1 ms (`task::sleep_for`) from then on.
@@ -41,7 +43,7 @@ counted in `CompletionStats::notification_errors`) leaves the result in place fo
   checked by value, reaped by the first `poll()` after the wake.
 - `test/driver_watchdog_test.cc` (CTest `completion_driver_watchdog`): every wake lost (the driver
   watches a descriptor nothing writes); each write is still reaped by the deadline, by value,
-  within a bound.
+  the slowest under 100 ms.
 - `test/completion_stress_test.cc` (CTest `completion_stress`): concurrent operations of writes,
   reads and syncs through the driver while another thread cancels some; every submitted primitive
   completes exactly once. CI runs it under TSan.

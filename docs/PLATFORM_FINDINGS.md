@@ -298,7 +298,7 @@ Xapiand measured single-write latency through this library on macOS x86_64 (6 tr
 PUTs of one small document, medians of the trials' p50 and p99): `AsioCompletionDriver` p50
 1.12 ms, p99 3.95 ms, against `InlineCompletion` on the same Asio loop at 0.93 / 1.50 ms. The
 queue submitted each write as `aio_write` with `SIGEV_NONE`, so nothing woke the loop when it
-finished: the driver reaped it on its 1 ms watchdog poll.
+finished: the driver reaped it when its 1 ms timer fired.
 
 `bench/aio_notify_probe.cc` asks the host which notifications an AIO write can deliver. macOS
 15.8 (Darwin 24.6, x86_64): `SIGEV_KEVENT` and `SIGEV_THREAD` fail at `aio_write` with `EAGAIN`;
@@ -310,27 +310,54 @@ signal disposition. FreeBSD accepts `SIGEV_KEVENT`.
 `EVFILT_USER` when it stores the result, so the loop wakes as the write finishes
 ([mechanisms/completion-wake.md](mechanisms/completion-wake.md)). Darwin's AIO already ran each
 request on a kernel thread, and the queue has one slot, so nothing is lost by it. The Asio
-driver waits on the descriptor alone, bounded by a 1 ms `task::deadline`, instead of an Asio
-operation group of the descriptor and a timer, which resumed the coroutine only after the
-cancelled timer's handler had run. FreeBSD keeps native AIO with `SIGEV_KEVENT`; Linux is
-unchanged.
+driver, on every platform, waits on the descriptor alone, bounded by a 1 ms `task::deadline`,
+instead of an Asio operation group of the descriptor and a timer, which resumed the coroutine
+only after the cancelled timer's handler had run. The deadline is a watchdog against a lost
+wake: with every wake lost, a write is reaped 1.83 ms (p50) to 2.47 ms (max) after its file call
+ends, one wheel tick plus the loop's wake late (500 writes, strict, at completion:56b18aa, job
+261202-045807-c2959a). FreeBSD keeps native AIO with `SIGEV_KEVENT`; Linux's queue is unchanged.
 
-**Where the time goes.** `bench/write_latency_probe.cc` times one 4 KiB append per write,
-500 us idle between writes, through `InlineCompletion` (on a `task::blocking_scheduler` and on
-the Asio loop), the driver, the driver on a file only the worker can run, and the handoff floor
-(a semaphore to a thread, `EVFILT_USER` back, no scheduler), and stamps each write's stages.
-A screen on macOS 15.8 x86_64 (i9-9980HK, APFS), at a light hold on a shared host, 3 trials x
-300 writes, medians in microseconds (the exclusive before/after rows replace it):
+**Before and after.** `bench/write_latency_probe.cc` times one 4 KiB append per write, 500 us
+idle between writes, through `InlineCompletion` (on a `task::blocking_scheduler` and on the Asio
+loop), the driver, the driver on a file only the worker can run, and (after) the handoff floor:
+a semaphore to a thread and `EVFILT_USER` back, with no scheduler. It stamps each write's stages.
+macOS 15.8 x86_64 (i9-9980HK, APFS), exclusive holds, four runs a side of 6 trials x 500 writes,
+before at completion:bdc77ba (native AIO, timer group) and after at completion:56b18aa. Each
+cell is the median over the 24 trials of the trial's p50 or p99, with the trials' range, in
+microseconds:
 
-| Arm | p50 | p99 | submit to the worker's call | the write | its end to the loop's reap |
-|---|---|---|---|---|---|
-| `InlineCompletion`, blocking scheduler | 55 | 410 | - | 52 | - |
-| `InlineCompletion`, Asio loop | 54 | 313 | - | 52 | - |
-| driver (every primitive on the worker) | 93 | 455 | 15 | 53 | 22 |
-| handoff floor, no scheduler | 77 | - | 11 | 47 | 17 |
+| Arm | p50 before | p50 after | p99 before | p99 after |
+|---|---|---|---|---|
+| `InlineCompletion`, blocking scheduler | 41.7 (25.2-56.4) | 41.8 (25.8-59.6) | 111 (50-1471) | 118 (54-126) |
+| `InlineCompletion`, Asio loop | 35.8 (26.9-52.9) | 38.0 (27.0-51.6) | 101 (47-135) | 94 (49-1187) |
+| driver, `PosixIO` file | 1344 (39-1386) | 64.4 (47.1-76.5) | 1540 (1281-1578) | 152 (77-175) |
+| driver, worker-only file | 79.2 (66.4-104.4) | 56.4 (47.8-80.5) | 180 (113-199) | 123 (78-182) |
+| handoff floor | - | 52.7 (41.1-74.8) | - | 120 (65-10286) |
 
-The driver pays two thread wakes that inline does not: the worker's, from its semaphore, and
-the loop's, from `kevent`. Together they are about 25-30 us of the driver's 38 us p50 over inline;
-the driver's own wait adds about 5 us over the floor (25-30 us before the deadline replaced the
-operation group). Spinning the loop or the worker would remove the wakes at the cost of CPU;
-this library does not.
+Jobs: before 261202-063629-aaf8a5, 261202-110245-1b1cec, 261202-110249-7989a1,
+261202-110253-a1db12; after 261202-063617-c450ab, 261202-110247-7ad8a9, 261202-110251-81166d,
+261202-110255-c1f664. Before, the driver's p50 was bimodal: a write that finished before the
+driver's first poll after submitting it was reaped at once, the rest at the 1 ms timer. One run
+caught most writes early (p50 39-88 us), three caught few (p50 1306-1386 us); every run's p99
+was 1.28-1.58 ms. After, every write wakes the loop as it finishes: the driver's p99 falls by
+about 10x and its p50 by 20x against the bimodal before.
+
+**What is left: the handoff.** The driver stays above `InlineCompletion` on the loop: paired by
+trial, its p50 is higher in 24 of 24 trials, by a median 23.4 us (9.9-35.8), outside the
+trials' spread, and its p99 by a median 49 us. The stamps say where it goes (medians of the
+four runs' stage medians, us):
+
+| Arm, after | submit to the worker's call | the write | its end to the loop's reap |
+|---|---|---|---|
+| `InlineCompletion`, Asio loop | 0.2 | 39.3 | 0.3 |
+| driver, worker-only file | 8.6 | 37.0 | 13.9 |
+| handoff floor | 8.1 | 33.2 | 12.3 |
+| driver, worker-only file, before | 9.6 | 41.1 | 33.5 |
+
+Two thread wakes that inline does not pay, the worker's from its semaphore (about 8 us) and the
+loop's from `kevent` (about 12 us), are the floor: paired by trial, the floor sits a median
+15.4 us above inline. The driver adds about 2 us over the floor in those two stages (its own
+wait cost 20 us more in the reap before the deadline replaced the operation group), and the
+driver on a `PosixIO` file matches it on the worker-only file within 1.6 us (paired median).
+Spinning the loop or the worker would remove the two wakes at the cost of a core; this library
+does not. At Xapiand's scale, a 0.93 ms write, the residue is about 2.5% of p50.

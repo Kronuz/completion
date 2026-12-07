@@ -154,7 +154,9 @@ int main(int argc, char **argv) {
 		const double slowest = run(io, file, lost);
 		// Each write is reaped by a poll: the one after submit, or one after a deadline.
 		check(lost->polls >= writes, "every write is reaped by a poll");
-		check(slowest < 1000, "a lost wake costs at most the watchdog's period, not a stall");
+		// The 1 ms deadline reaps at 1.8-2.5 ms (one wheel tick plus the loop's wake); 100 ms
+		// leaves room for a loaded or sanitized host and still fails a watchdog slower than that.
+		check(slowest < 100, "a lost wake costs about the watchdog's period, not a stall");
 		std::cout << "driver_watchdog: " << writes << " writes with every wake lost, " << lost->polls
 				  << " polls, slowest " << slowest << " ms\n";
 	} catch (const std::exception &error) {

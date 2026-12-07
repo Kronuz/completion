@@ -10,7 +10,7 @@ Part of [Kronuz C++ Libraries](https://github.com/Kronuz/cpp-libraries), a colle
 Owned file I/O for C++20: io_uring and POSIX AIO drivers that keep every in-flight buffer alive
 until the kernel is done. An operation owns its buffers, names and file leases and issues one
 primitive at a time to whichever driver the host runs: synchronous, io_uring on Linux, POSIX
-AIO on FreeBSD and macOS, or `task::task` coroutines on Asio. A hardened directory backend and explicit file
+AIO on FreeBSD, a worker thread on macOS, or `task::task` coroutines on Asio. A hardened directory backend and explicit file
 and directory barriers make writes durable. It is the storage layer under
 [journal](https://github.com/Kronuz/journal) and [strata](https://github.com/Kronuz/strata).
 

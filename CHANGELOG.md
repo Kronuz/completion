@@ -14,9 +14,15 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   reads and writes included, on its worker, whose `EVFILT_USER` trigger makes the notification
   descriptor readable when the primitive finishes. Darwin's POSIX AIO cannot notify a kqueue
   (`SIGEV_KEVENT` and `SIGEV_THREAD` are refused, `EVFILT_AIO` is unsupported), so a native
-  write waited for `AsioCompletionDriver`'s 1 ms watchdog poll. FreeBSD (AIO with
-  `SIGEV_KEVENT`) and Linux are unchanged; `needs_native_polling()` is false on every platform.
-  See `docs/mechanisms/completion-wake.md` and `docs/PLATFORM_FINDINGS.md`, "Completion wake".
+  write waited for `AsioCompletionDriver`'s 1 ms timer. On macOS x86_64 the driver's
+  single-write p99 falls from 1.54 ms to 152 us. FreeBSD's queue (AIO with `SIGEV_KEVENT`) and
+  Linux's are unchanged; `needs_native_polling()` is false on every platform. See
+  `docs/mechanisms/completion-wake.md` and `docs/PLATFORM_FINDINGS.md`, "Completion wake".
+- **`AsioCompletionDriver` waits on the descriptor alone, on every platform.** One `async_wait`
+  bounded by a 1 ms `task::deadline` replaces the operation group of the descriptor and a
+  `steady_timer`, which resumed only after the cancelled timer's handler ran: about 20 us less
+  per wake. The watchdog now reaps a lost wake 1.8-2.5 ms after the primitive ends (one wheel
+  tick plus the loop's wake), and Linux's ring-full retry waits as long.
 
 ## 2026-12-01
 
