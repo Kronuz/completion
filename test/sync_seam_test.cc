@@ -279,10 +279,10 @@ void timer(c::SyncRun run, bool started) noexcept {
 	told.push_back({run, started, Clock::now(), std::this_thread::get_id()});
 }
 // The real call, taking at least `slow`, so a reported interval that misses it shows.
-template <int (*Call)(int)> int slow_call(int fd) {
+template <class Call> int slowly(Call call) {
 	const auto entered = Clock::now();
 	std::this_thread::sleep_for(slow);
-	const int result = Call(fd);
+	const int result = call();
 	const int error = errno;
 	{
 		std::lock_guard lock(timing_mutex);
@@ -291,9 +291,13 @@ template <int (*Call)(int)> int slow_call(int fd) {
 	errno = error;
 	return result;
 }
+template <int (*Call)(int)> int slow_call(int fd) { return slowly([&] { return Call(fd); }); }
+#ifdef __APPLE__
+int slow_fcntl(int fd, int command) { return slowly([&] { return ::fcntl(fd, command); }); }
+#endif
 void replace_slow(c::PosixIO &io) {
 #ifdef __APPLE__
-	io.replace_sync_calls(&slow_call<::fsync>, nullptr);
+	io.replace_sync_calls(&slow_call<::fsync>, &slow_fcntl);
 #elif defined(__linux__)
 	io.replace_sync_calls(&slow_call<::fsync>, &slow_call<::fdatasync>, nullptr, &slow_call<::syncfs>);
 #else
@@ -349,9 +353,8 @@ void timing_flush_device(const std::filesystem::path &base) {
 			  ("flush_device is told (call, start) then (call, end)" + at).c_str());
 		check(told[0].at >= before && told[1].at <= after && told[0].thread == std::this_thread::get_id() && told[1].thread == told[0].thread,
 			  ("flush_device is told on the caller's thread, inside the call" + at).c_str());
-#ifndef __APPLE__
-		check(called.size() == 1 && told[1].at - told[0].at >= slow, ("flush_device's flush (Linux syncfs, FreeBSD directory fsync) is the call told" + at).c_str());
-#endif
+		check(called.size() == 1 && told[1].at - told[0].at >= slow,
+			  ("flush_device's flush (macOS F_FULLFSYNC, Linux syncfs, FreeBSD directory fsync) is the call told" + at).c_str());
 	}
 }
 

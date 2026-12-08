@@ -14,7 +14,7 @@ task awaits   completion_ref::run(operation, token)
 
 ## `SyncData`
 
-`PrimitiveKind::SyncData` (ordinal 25, appended) runs `File::sync_data()`: the file's data and the metadata needed to read it back, not the timestamps. A preallocated turn log, where no write changes the size, needs nothing more per commit. `PosixFile::sync_data` is `fdatasync` on Linux and FreeBSD and `F_FULLFSYNC` on macOS, whose `fdatasync` leaves the data in the drive's cache; any other `File` runs its own `sync_data`, which defaults to `sync`.
+`PrimitiveKind::SyncData` (ordinal 25, appended) runs `File::sync_data()`: the file's data and the metadata needed to read it back, not the timestamps. A preallocated turn log, where no write changes the size, needs nothing more per commit. `PosixFile::sync_data` is the call `sync_call` names for `SyncSite::data` ([flush-mode.md](flush-mode.md)): `fdatasync` on Linux, `fsync` on FreeBSD, and on macOS `F_FULLFSYNC` in full mode and `F_BARRIERFSYNC` in plain mode; any other `File` runs its own `sync_data`, which defaults to `sync`.
 
 | Backend | Where it runs |
 |---|---|

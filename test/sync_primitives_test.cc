@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <sys/stat.h>
@@ -144,7 +145,7 @@ CallSites call_sites_for([[maybe_unused]] c::FlushMode mode) {
 	if (mode == c::FlushMode::full) {
 		return {{"full:owner.lock"}, {"full:a"}, {"full:a"}, {"fsync:a", "full:a"}, {"full:a"}, {"fsync:dir", "full:owner.lock"}};
 	}
-	return {{"fsync:owner.lock"}, {"fsync:a"}, {"fsync:a"}, {"fsync:a"}, {"fsync:a"}, {"fsync:dir"}};
+	return {{"fsync:owner.lock"}, {"fsync:a"}, {"barrier:a"}, {"fsync:a"}, {"barrier:a"}, {"fsync:dir"}};
 #elif defined(__linux__)
 	return {{"fsync:owner.lock"}, {"fsync:a"}, {"fdatasync:a"}, {"writeback:a", "fsync:a"}, {"fdatasync:a"}, {"fsync:dir"}};
 #else
@@ -303,24 +304,39 @@ void sequences(const std::filesystem::path &base, c::FlushMode mode) {
 	}
 }
 
-// sync_call, the one table from a site and a mode to the call, on every platform's row. Checked
-// at run time, so a mutant of a row builds and fails here.
+// sync_call, the one table from a site and a mode to the call, by value: every site, mode and
+// platform. Checked at run time, so a mutant of a row builds and fails here, one FAIL line per row.
 void table_rows() {
 	using kronuz::journal::sync_call;
 	using Site = kronuz::journal::SyncSite;
 	using Call = kronuz::journal::SyncCall;
 	using Platform = kronuz::journal::SyncPlatform;
 	const auto full = c::FlushMode::full, plain = c::FlushMode::plain;
-	for (auto site : {Site::file, Site::data, Site::directory, Site::order, Site::device}) {
-		check(sync_call(site, full, Platform::macos) == Call::full_fsync, "macOS full is F_FULLFSYNC at every site");
-		check(sync_call(site, plain, Platform::macos) == (site == Site::order ? Call::barrier_fsync : site == Site::device ? Call::full_fsync : Call::fsync),
-			"macOS plain is fsync, F_BARRIERFSYNC at an ordering point, and F_FULLFSYNC for the device flush");
-		for (auto mode : {full, plain}) {
-			check(sync_call(site, mode, Platform::linux_kernel) == (site == Site::data ? Call::fdatasync : site == Site::device ? Call::syncfs : Call::fsync),
-				"Linux is fsync, fdatasync for sync_data, and syncfs for the device flush, in both modes");
-			check(sync_call(site, mode, Platform::other) == Call::fsync, "elsewhere fsync, in both modes");
+	const Site sites[] = {Site::file, Site::data, Site::directory, Site::order, Site::device};
+	// Per platform and mode, the call at file, data, directory, order and device.
+	const struct { Platform platform; c::FlushMode mode; Call calls[5]; } rows[] = {
+		{Platform::macos, full, {Call::full_fsync, Call::full_fsync, Call::full_fsync, Call::full_fsync, Call::full_fsync}},
+		{Platform::macos, plain, {Call::fsync, Call::barrier_fsync, Call::fsync, Call::barrier_fsync, Call::full_fsync}},
+		{Platform::linux_kernel, full, {Call::fsync, Call::fdatasync, Call::fsync, Call::fsync, Call::syncfs}},
+		{Platform::linux_kernel, plain, {Call::fsync, Call::fdatasync, Call::fsync, Call::fsync, Call::syncfs}},
+		{Platform::other, full, {Call::fsync, Call::fsync, Call::fsync, Call::fsync, Call::fsync}},
+		{Platform::other, plain, {Call::fsync, Call::fsync, Call::fsync, Call::fsync, Call::fsync}},
+	};
+	const char *site_names[] = {"file", "data", "directory", "order", "device"};
+	const char *platform_names[] = {"macos", "linux_kernel", "other"};
+	const char *call_names[] = {"fsync", "fdatasync", "full_fsync", "barrier_fsync", "syncfs"};
+	int wrong = 0;
+	for (const auto &row : rows) {
+		for (std::size_t i = 0; i < std::size(sites); ++i) {
+			const Call got = sync_call(sites[i], row.mode, row.platform);
+			if (got == row.calls[i]) { continue; }
+			++wrong;
+			std::cerr << "FAIL sync_call(" << site_names[i] << ", " << (row.mode == full ? "full" : "plain") << ", "
+					  << platform_names[static_cast<int>(row.platform)] << ") is " << call_names[static_cast<int>(got)] << ", want "
+					  << call_names[static_cast<int>(row.calls[i])] << '\n';
 		}
 	}
+	check(wrong == 0, "sync_call matches the table at every site, mode and platform");
 	using kronuz::journal::batch_weakens;
 	check(batch_weakens(full, plain, Platform::macos), "macOS: a plain batch would weaken a full file");
 	check(!batch_weakens(plain, full, Platform::macos) && !batch_weakens(full, full, Platform::macos) && !batch_weakens(plain, plain, Platform::macos),
@@ -408,7 +424,7 @@ Crossed crossed_for([[maybe_unused]] c::FlushMode file_mode) {
 		return {sync, order, {"full:a"}, {"full:a"}};
 	}
 	const Log batch{"fsync:a", "fsync:d", "fsync:b", "fsync:batchdir", "full:a"};  // a full batch
-	return {batch, batch, {"fsync:a", "full:a"}, {"fsync:a"}};
+	return {batch, batch, {"fsync:a", "full:a"}, {"barrier:a"}};
 #elif defined(__linux__)
 	const Log group{"writeback:a", "writeback:d", "writeback:b", "fsync:a", "fsync:d", "fsync:b", "fsync:batchdir"};
 	return {group, group, {"writeback:a", "fsync:a"}, {"fdatasync:a"}};
@@ -454,6 +470,7 @@ void reusable(const std::filesystem::path &base, c::FlushMode mode) {
 	Log want_sync{"fsync:r"}, want_data{"fsync:r"};
 #ifdef __APPLE__
 	if (mode == c::FlushMode::full) { want_sync = want_data = {"full:r"}; }
+	else { want_data = {"barrier:r"}; }
 #elif defined(__linux__)
 	want_data = {"fdatasync:r"};
 #endif

@@ -2,7 +2,7 @@
 
 # The ordering barrier: what it guarantees, and where it warns
 
-In plain flush mode, `order_files_and_directory` issues `F_BARRIERFSYNC` on macOS where full mode issues `F_FULLFSYNC` (`commit-barriers.md`, `flush-mode.md`). The barrier orders; it is not a flush. Its order is guaranteed only on Apple SSDs. `PosixIO` reports each volume where it ordered on other storage, once per process; a host that cannot vouch for its storage builds its `PosixIO` in full mode. The mode is the caller's, with no default (owner, 2026-10-29, D10; 2026-11-24, Xapiand PLAN D177).
+In plain flush mode, `order_files_and_directory` and `File::sync_data` issue `F_BARRIERFSYNC` on macOS where full mode issues `F_FULLFSYNC` (`commit-barriers.md`, `flush-mode.md`). The barrier orders; it is not a flush. Its order is guaranteed only on Apple SSDs. `PosixIO` reports each volume where it ordered on other storage, once per process; a host that cannot vouch for its storage builds its `PosixIO` in full mode. The mode is the caller's, with no default (owner, 2026-10-29, D10; 2026-11-24, Xapiand PLAN D177).
 
 Linux and FreeBSD issue no barrier: there `order_files_and_directory` is `sync_files_and_directory`, every call is a durable `fsync`, and the warning is never called.
 
@@ -43,6 +43,7 @@ On an x86_64 Mac's internal SSD the classification reads `APPLE SSD AP1024M (PCI
 
 ## Limits
 
+- A `File::sync_data` barrier is not reported: a file does not reach its backend's check, so the volume warns at the backend's first ordering point.
 - "Once per process" is per copy of the header's inline state: two shared libraries that each compile `posix.h` with hidden visibility warn once each.
 - A volume is keyed by `st_dev`. The system and data volumes of an APFS volume group report the same `st_dev` and warn as one. A device number reused by a later mount in the same process is not classified again.
 - The rule trusts IOKit's product name and location. An Apple SSD in an external enclosure warns (location `External`); a non-Apple drive reporting itself as `APPLE SSD` and `Internal` would not.

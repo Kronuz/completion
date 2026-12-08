@@ -1,4 +1,4 @@
-> Status: CURRENT (2026-11-24) the flush mode every `PosixIO` sync follows. Source chapter for the Architecture and Design book, beside section 5.1 (`commit-barriers.md`).
+> Status: CURRENT (2026-12-08) the flush mode every `PosixIO` sync follows. Source chapter for the Architecture and Design book, beside section 5.1 (`commit-barriers.md`).
 
 # Flush modes: one choice for every sync
 
@@ -11,9 +11,16 @@ On macOS `fsync` hands data to the drive and returns while it sits in the drive'
 - **Files carry it.** Each `PosixFile` copies its backend's `SyncCalls` when it opens, because files may outlive their backend; a reusable file gets it from `make_closed_file`, and no open into it changes it. `File::sync` and `File::sync_data` follow it, which is how the turn barrier's `SyncData`, run by a queue worker straight on the file, follows the mode. A file opened before `replace_sync_calls` keeps the calls it opened with. A `PosixFile` is 16 bytes on 64-bit targets: the vtable pointer, the descriptor, `SyncCalls` and the lease flag (`static_assert` in `posix_file.h`).
 - **A batch never weakens a file.** A backend batches another backend's `PosixFile`s too. A file the batch would sync with a weaker call than its own (`batch_weakens`: on macOS, a `full` file in a `plain` batch) syncs itself through `File::sync` first, as a file of a non-POSIX backend does; a `plain` file in a `full` batch shares the batch's full flush, which is stronger. This holds on every batch path: `sync_files`, `sync_files_and_directory`, `order_files_and_directory`, and the `Sync`, `SyncFiles` and `OrderFiles` primitives, which call them (`cross_backend`).
 - **macOS full.** Every durable sync and every ordering point is `F_FULLFSYNC`: a single file directly; a batch `fsync`s each file (and the directory) and then flushes each distinct device once; `sync_directory` flushes through `owner.lock` when held.
-- **macOS plain.** A durable sync is `fsync` alone, a batch included, with no device lookup; an ordering point `fsync`s every file and the directory, then issues one `F_BARRIERFSYNC` on the directory's device. A file on another device keeps its `fsync`: a barrier orders only its own device, and plain mode promises nothing against power loss.
+- **macOS plain.** A durable sync is `fsync` alone, a batch included, with no device lookup; an ordering point `fsync`s every file and the directory, then issues one `F_BARRIERFSYNC` on the directory's device. A file on another device keeps its `fsync`: a barrier orders only its own device, and plain mode promises nothing against power loss. `File::sync_data` is one `F_BARRIERFSYNC` on the file: see below.
 - **Linux and FreeBSD.** Both modes make the same calls: `fsync` (Linux: `fdatasync` for `sync_data`, and a writeback hint before a batch). The io_uring and AIO drivers issue their own `fsync`/`fdatasync` and never read the mode.
 
+## `sync_data` in plain mode: a barrier per turn
+
+On macOS in plain mode `File::sync_data` (the turn barrier's `SyncData`, `SyncSite::data`) issues `F_BARRIERFSYNC`, still one call per turn (D198). The call writes the file's dirty pages to the drive as `fsync` does, then orders them: everything handed to the drive before it, this turn and every earlier sync, persists before anything issued after it, the next turn's write included. It does not flush the drive's cache, so a returned turn is no more durable than with `fsync`; what changes is the order a power cut can leave. With a bare `fsync`, turns pushed after the last ordering point sat in the cache in no order, so a cut could keep turn N+2's sector and drop turn N's; journal recovery reads an incomplete turn before a complete one as damage and loses every group its block names (journal `docs/mechanisms/record-order.md`, L1). With the barrier a cut keeps a prefix of the turns, the first one it drops torn at most, which is what recovery's rule assumes (a write starts only after the earlier write's barrier returned).
+
+Like every plain barrier it falls back to `F_FULLFSYNC` where the filesystem lacks the call (`ENOTSUP`, `EOPNOTSUPP`, `ENOTTY`), and any other error fails `sync_data` with its errno, never retried as a flush (`errno_rule` in `test/sync_calls_test.cc`). Its order holds only on Apple SSDs ([barriers.md](barriers.md)); a `sync_data` barrier does not itself report the volume: the backend's first ordering point does. Full mode (`F_FULLFSYNC`), Linux (`fdatasync`) and FreeBSD (`fsync`) are unchanged: their call is durable, so it already orders.
+
+The cost per call is measured below ("Cost").
 ## `flush_device`: a device flush in any mode
 
 `IO::flush_device()` (`io.h`) asks the device to flush its write cache now, whatever the flush mode, plain included, for the writes already synced. A host calls it where a promise must survive a power loss although its syncs are plain (Xapiand's strata re-found flushes the journal's device before the commit point that names it). It is synchronous, a `void` shaped like `sync_directory()`, and a failure throws `std::system_error` with the call's errno, as `sync_directory()` does.
@@ -48,10 +55,14 @@ A file reads only an entry written before its backend held the index, and an ent
 | Event | Full mode | Plain mode |
 |---|---|---|
 | Application or kernel crash | Every returned sync | Every returned sync |
-| Power loss, macOS | Every returned sync | Nothing promised; on an Apple SSD, barrier order holds |
+| Power loss, macOS | Every returned sync | Nothing promised; on an Apple SSD, barrier order holds: each `sync_data` and ordering point ahead of every later write |
 | Power loss, Linux and FreeBSD | As the filesystem's `fsync` | The same |
 
 Plain mode matches Xapiand's write-ahead log on macOS (Xapiand PLAN D177); Detent passes full.
+
+## Cost
+
+COST_PENDING
 
 ## Not measured
 
@@ -59,4 +70,4 @@ Either mode's commit cost (full: two full flushes per commit; plain: one barrier
 
 ## Code
 
-`include/completion/posix_sync.h`: `FlushMode`, `SyncSite`, `SyncCall`, `sync_call`, `SyncCalls::issue`, `file_sync`, `files_sync_devices`. `include/completion/posix.h`: `PosixIOOptions::flush_mode`, `sync_directory`, `flush_device`, `order_files_and_directory`, `lock_owner`. `include/completion/posix_file.h`: `PosixFile`. Tests: `test/sync_primitives_test.cc` (`sequences`, `call_sites`, `cross_backend`, `reusable`, both modes, every platform; `flush_mode_values`, `table_rows`), `test/sync_calls_test.cc` (`plain_protocol`, `full_protocol`, `full_refusal`; on Linux and FreeBSD, both modes' identical sequence), `test/sync_files_test.cc` (`plain_batches`).
+`include/completion/posix_sync.h`: `FlushMode`, `SyncSite`, `SyncCall`, `sync_call`, `SyncCalls::issue`, `file_sync`, `files_sync_devices`. `include/completion/posix.h`: `PosixIOOptions::flush_mode`, `sync_directory`, `flush_device`, `order_files_and_directory`, `lock_owner`. `include/completion/posix_file.h`: `PosixFile`. Tests: `test/sync_primitives_test.cc` (`sequences`, `call_sites`, `cross_backend`, `reusable`, both modes, every platform; `flush_mode_values`; `table_rows`, the whole table by value, one `FAIL` line per wrong row), `test/sync_calls_test.cc` (`plain_protocol`, `full_protocol`, `full_refusal`, `errno_rule`; on Linux and FreeBSD, both modes' identical sequence), `test/sync_files_test.cc` (`plain_batches`). The cost probe: `test/sync_data_cost_probe.cc` and `test/sync_data_cost.sh`.

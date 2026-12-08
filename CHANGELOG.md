@@ -6,6 +6,18 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-08
+
+### Changed
+
+- **macOS plain mode orders each turn.** `File::sync_data` (`sync_call(SyncSite::data,
+  FlushMode::plain, SyncPlatform::macos)`) issues `F_BARRIERFSYNC` in place of `fsync`: each
+  turn's write reaches the drive ahead of every later write, so a power cut keeps a prefix of
+  the turns instead of a later turn without an earlier one, which journal recovery reads as
+  damage (D198). Still one call per turn, no more durable than before; it falls back to
+  `F_FULLFSYNC` where the filesystem lacks the barrier. Full mode, Linux and FreeBSD are
+  unchanged. Cost per call: `docs/mechanisms/flush-mode.md`, "Cost".
+
 ## 2026-12-02
 
 ### Changed

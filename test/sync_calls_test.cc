@@ -130,7 +130,8 @@ struct Fixture {
 };
 Log cat(Log a, const Log& b) { a.insert(a.end(), b.begin(), b.end()); return a; }
 
-// Plain mode: fsync is every durable sync, one barrier every ordering point; no full flush.
+// Plain mode: fsync is every durable sync, one barrier every ordering point and File::sync_data;
+// no full flush but flush_device's.
 void plain_protocol(const std::filesystem::path& base) {
 	Fixture f(base / "plain", {.flush_mode = j::FlushMode::plain});
 	const Log stage{"fsync:a", "fsync:b", "fsync:c", "fsync:" + f.dir()};
@@ -148,7 +149,7 @@ void plain_protocol(const std::filesystem::path& base) {
 	expect(run([&] { f.io->sync_files_and_directory({}); }), {"fsync:" + f.dir()}, "an empty durable batch syncs the directory");
 	expect(run([&] { f.io->sync_files(f.all); }), {"fsync:a", "fsync:b", "fsync:c"}, "sync_files fsyncs each file");
 	expect(run([&] { f.files[0]->sync(); }), {"fsync:a"}, "File::sync is an fsync");
-	expect(run([&] { f.files[0]->sync_data(); }), {"fsync:a"}, "File::sync_data is an fsync");
+	expect(run([&] { f.files[0]->sync_data(); }), {"barrier"}, "File::sync_data is one barrier, which orders the turn");
 	// A foreign file syncs itself; the directory is still ordered.
 	Log foreign_log;
 	Foreign foreign(f.io->open_existing("a"), foreign_log);
@@ -264,6 +265,21 @@ void errno_rule(const std::filesystem::path& base) {
 	barrier_error = EINTR; barrier_failures = 1;
 	expect(run([&] { f.io->order_files_and_directory(f.all); }),
 		{"fsync:a", "fsync:b", "fsync:c", "fsync:" + f.dir(), "barrier", "barrier"}, "an interrupted barrier retries the barrier");
+	// File::sync_data's barrier follows the same rule.
+	for (int error : {EIO, ENOSPC, EINVAL}) {
+		barrier_error = error; barrier_failures = 1000;
+		bool threw = false;
+		calls.clear();
+		try { f.files[0]->sync_data(); }
+		catch (const std::system_error& e) { threw = e.code() == std::error_code(error, std::generic_category()); }
+		check(threw && calls == Log{"barrier"}, "a failed sync_data barrier fails with its errno and is not retried as a full flush");
+	}
+	for (int error : {ENOTSUP, EOPNOTSUPP, ENOTTY}) {
+		barrier_error = error; barrier_failures = 1000;
+		expect(run([&] { f.files[0]->sync_data(); }), {"barrier", "full"}, "an unsupported sync_data barrier falls back to a full flush");
+	}
+	barrier_error = EINTR; barrier_failures = 1;
+	expect(run([&] { f.files[0]->sync_data(); }), {"barrier", "barrier"}, "an interrupted sync_data barrier retries the barrier");
 	barrier_error = 0; barrier_failures = 0;
 }
 

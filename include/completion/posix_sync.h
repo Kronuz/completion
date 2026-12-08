@@ -43,7 +43,8 @@ namespace kronuz::journal {
 
 // How far PosixIO's syncs push data on macOS, chosen by whoever builds the PosixIO: `full` issues
 // F_FULLFSYNC for every durable sync and every ordering point; `plain` issues fsync for durable
-// syncs, which leaves data in the drive's cache, and F_BARRIERFSYNC for ordering points. Linux and
+// syncs, which leaves data in the drive's cache, and F_BARRIERFSYNC for File::sync_data and
+// ordering points, which orders it ahead of every later write. Linux and
 // FreeBSD make the same calls in both modes. It has no default, so PosixIOOptions{} does not compile,
 // and Value has no zero: a value-initialized Value names no mode, and FlushMode refuses it.
 class FlushMode {
@@ -71,7 +72,8 @@ inline constexpr SyncPlatform host_sync_platform = SyncPlatform::linux_kernel;
 inline constexpr SyncPlatform host_sync_platform = SyncPlatform::other;
 #endif
 // The one place a flush mode becomes a call. macOS: full is F_FULLFSYNC everywhere; plain is
-// fsync, and F_BARRIERFSYNC at an ordering point. Linux: fsync, and fdatasync for sync_data, in
+// fsync, and F_BARRIERFSYNC for sync_data and at an ordering point (D198: a turn's barrier orders
+// it ahead of the next turn). Linux: fsync, and fdatasync for sync_data, in
 // either mode. Elsewhere: fsync. The device site flushes whatever the mode: F_FULLFSYNC on macOS,
 // syncfs on Linux, the directory fsync on FreeBSD (docs/mechanisms/flush-mode.md).
 constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platform = host_sync_platform) noexcept {
@@ -80,7 +82,7 @@ constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platfor
 		if (mode == FlushMode::full) { return SyncCall::full_fsync; }
 		switch (site) {
 		case SyncSite::file: return SyncCall::fsync;
-		case SyncSite::data: return SyncCall::fsync;
+		case SyncSite::data: return SyncCall::barrier_fsync;
 		case SyncSite::directory: return SyncCall::fsync;
 		case SyncSite::order: return SyncCall::barrier_fsync;
 		case SyncSite::device: return SyncCall::full_fsync;
