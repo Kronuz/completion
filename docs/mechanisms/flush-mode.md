@@ -63,7 +63,14 @@ Plain mode matches Xapiand's write-ahead log on macOS (Xapiand PLAN D177); Deten
 
 ## Cost
 
-COST_PENDING
+One plain `File::sync_data` after a 4 KiB overwrite of a preallocated, synced file, before (`fsync`, completion:718aa37) and after (`F_BARRIERFSYNC`), on this host: an Intel i9-9980HK Mac (x86_64), the internal APFS PCIe SSD. Job 261208-122754-d793df, strict, 16 trials of 1,000 timed calls per arm after 50 warm-up calls, the arm order alternating per trial; each probe checks that every timed call issued exactly the one call its tree's table names (`test/sync_data_cost.sh`).
+
+| Arm | Call issued | p50 per call | p99 per call | max | Trial p50 range |
+|---|---|---|---|---|---|
+| before | `fsync` | 34.2 µs | 96.5 µs | 222.5 µs | 31.0 to 35.6 µs |
+| after | `F_BARRIERFSYNC` | 245.0 µs | 1,779.4 µs | 4,083.4 µs | 231.4 to 257.7 µs |
+
+The barrier costs about 211 µs more per turn at the median (7.2x) and 1.7 ms more at p99 (18x); the trial ranges do not overlap. A writer that waits for each turn's `sync_data` goes from about 29,000 to about 4,100 turns a second at the median. That is still about 80 times cheaper than full mode's `F_FULLFSYNC` (about 20 ms a call, the figure above, not measured here), the only other call that orders a turn on macOS.
 
 ## Not measured
 
