@@ -10,7 +10,7 @@ whose break nothing can observe, passes (it survives). m1 to m14 are the ones th
 (docs/reviews/cl-2-code.md, finding CL2-5) listed; s1 to s8 break the sync primitives and the read-only opens (the device
 flush, the ordering barrier, the directory sync, a file's fsync, which primitive runs, the read-only flag); t1 and t2 break the
 Stage policy of image preparation (the stop before the sync, the close after a failure); f1 to f9 break the flush mode
-(plain issuing F_FULLFSYNC, full issuing fsync, full falling back to fsync, a plain batch weakening a full file, a reusable
+(plain issuing F_FULLFSYNC, plain sync_data issuing fsync, full issuing fsync, full falling back to fsync, a plain batch weakening a full file, a reusable
 file losing its mode, a mode nobody chose). Each is an exact-anchor replacement
 that must match exactly once.
 
@@ -159,10 +159,9 @@ MUTANTS = [
                  '\t\tif (result < 0) { system_failure("durably sync journal file"); }'),
            expect={"Darwin": "survived", "default": "killed"},
            why="Linux and FreeBSD only: files_sync is their per-file fsync loop; macOS stages through files_sync_devices"),
-    Mutant("f1", "plain mode keeps F_FULLFSYNC for File::sync_data, the turn barrier", POSIX_SYNC,
-           '\t\tcase SyncSite::data: return SyncCall::fsync;', '\t\tcase SyncSite::data: return SyncCall::full_fsync;',
-           expect={"Darwin": "killed", "default": "survived"},
-           why="sync_primitives_test call_sites (plain) records File::sync_data and SyncData as fsync; only macOS reads the macOS row"),
+    Mutant("f1", "plain mode issues fsync for File::sync_data, the turn barrier, which orders nothing (D198)", POSIX_SYNC,
+           '\t\tcase SyncSite::data: return SyncCall::barrier_fsync;', '\t\tcase SyncSite::data: return SyncCall::fsync;',
+           why="sync_primitives_test table_rows checks the macOS row by value on every platform; on macOS call_sites records File::sync_data and SyncData as one barrier"),
     Mutant("f2", "plain mode keeps F_FULLFSYNC in sync_directory", POSIX_SYNC,
            '\t\tcase SyncSite::directory: return SyncCall::fsync;', '\t\tcase SyncSite::directory: return SyncCall::full_fsync;',
            expect={"Darwin": "killed", "default": "survived"},
