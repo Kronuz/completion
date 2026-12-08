@@ -77,7 +77,7 @@ not compile. Every sync the backend and its files issue follows it: `File::sync`
 
 | Platform | `full` | `plain` |
 |---|---|---|
-| macOS | `F_FULLFSYNC` for every durable sync and ordering point (a batch: `fsync` each, then one per device) | `fsync` for durable syncs; one `F_BARRIERFSYNC` per ordering point, or `F_FULLFSYNC` where the filesystem lacks the barrier (the call fails where that is unsupported too) |
+| macOS | `F_FULLFSYNC` for every durable sync and ordering point (a batch: `fsync` each, then one per device) | `fsync` for durable syncs; one `F_BARRIERFSYNC` per ordering point and per `sync_data` (each turn ordered ahead of later writes), or `F_FULLFSYNC` where the filesystem lacks the barrier (the call fails where that is unsupported too) |
 | Linux | `fsync`; `fdatasync` for `sync_data`; writeback hints before a batch | the same calls |
 | FreeBSD | `fsync` | the same calls |
 

@@ -21,6 +21,7 @@ On macOS in plain mode `File::sync_data` (the turn barrier's `SyncData`, `SyncSi
 Like every plain barrier it falls back to `F_FULLFSYNC` where the filesystem lacks the call (`ENOTSUP`, `EOPNOTSUPP`, `ENOTTY`), and any other error fails `sync_data` with its errno, never retried as a flush (`errno_rule` in `test/sync_calls_test.cc`). Its order holds only on Apple SSDs ([barriers.md](barriers.md)); a `sync_data` barrier does not itself report the volume: the backend's first ordering point does. Full mode (`F_FULLFSYNC`), Linux (`fdatasync`) and FreeBSD (`fsync`) are unchanged: their call is durable, so it already orders.
 
 The cost per call is measured below ("Cost").
+
 ## `flush_device`: a device flush in any mode
 
 `IO::flush_device()` (`io.h`) asks the device to flush its write cache now, whatever the flush mode, plain included, for the writes already synced. A host calls it where a promise must survive a power loss although its syncs are plain (Xapiand's strata re-found flushes the journal's device before the commit point that names it). It is synchronous, a `void` shaped like `sync_directory()`, and a failure throws `std::system_error` with the call's errno, as `sync_directory()` does.
