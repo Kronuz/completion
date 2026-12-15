@@ -32,6 +32,7 @@
 #include <aio.h>
 #include <atomic>
 #include <semaphore>
+#include <system_error>
 #include <sys/event.h>
 #include <thread>
 #include <utility>
@@ -43,9 +44,17 @@ namespace kronuz::journal {
 // FreeBSD runs reads, writes and syncs (aio_fsync, O_DSYNC for SyncData) as native AIO with
 // SIGEV_KEVENT notification. macOS runs every primitive on the worker: its AIO cannot notify a
 // kqueue (docs/PLATFORM_FINDINGS.md, "Completion wake"), and the worker's EVFILT_USER can.
+// The policy picks the backend: Fallback never calls aio_*; RequireNative throws on macOS and, on
+// FreeBSD, completes a refused AIO admission with its error instead of running it on the worker.
 class BsdCompletionQueue {
   public:
-	BsdCompletionQueue() {
+	explicit BsdCompletionQueue(CompletionPolicy policy = CompletionPolicy::Automatic) : policy_(policy) {
+		if (!native_platform && policy != CompletionPolicy::Fallback) {
+			setup_error_ = ENOTSUP;
+			if (policy == CompletionPolicy::RequireNative) {
+				throw std::system_error(ENOTSUP, std::generic_category(), "native completion IO");
+			}
+		}
 		queue_ = ::kqueue();
 		if (queue_ < 0) {
 			detail::system_failure("create IO notification queue");
@@ -79,6 +88,8 @@ class BsdCompletionQueue {
 	}
 	int notification_descriptor() const noexcept { return queue_; }
 	bool needs_native_polling() const noexcept { return false; }
+	bool native_available() const noexcept { return native_platform && policy_ != CompletionPolicy::Fallback; }
+	int setup_error() const noexcept { return setup_error_; }
 	CompletionStats stats() const noexcept {
 		auto result = stats_;
 		result.notification_errors += wake_errors_.load(std::memory_order_relaxed);
@@ -99,7 +110,7 @@ class BsdCompletionQueue {
 		// Validate every native argument before marking this primitive submitted.
 #ifdef __FreeBSD__
 		auto file = std::dynamic_pointer_cast<detail::PosixFile>(request.file);
-		const bool native = file && (request.kind == PrimitiveKind::Write || request.kind == PrimitiveKind::Read ||
+		const bool native = policy_ != CompletionPolicy::Fallback && file && (request.kind == PrimitiveKind::Write || request.kind == PrimitiveKind::Read ||
 									 request.kind == PrimitiveKind::Sync || request.kind == PrimitiveKind::SyncData);
 		if (native) {
 			control_ = {};
@@ -139,9 +150,9 @@ class BsdCompletionQueue {
 			}
 			auto error = errno;
 			++stats_.native_rejected;
-			// A failed submission has not queued the request. Unsupported or
-			// unavailable admission can use the already-reserved fallback slot.
-			if (error != ENOSYS && error != ENOTSUP && error != EAGAIN) {
+			// A failed submission has not queued the request. Unsupported or unavailable admission
+			// can use the already-reserved fallback slot, unless the policy requires native AIO.
+			if (policy_ == CompletionPolicy::RequireNative || (error != ENOSYS && error != ENOTSUP && error != EAGAIN)) {
 				result_ = error_completion(error);
 				ready_.store(true, std::memory_order_release);
 				return true;
@@ -230,6 +241,13 @@ class BsdCompletionQueue {
 			}
 		}
 	}
+#ifdef __FreeBSD__
+	static constexpr bool native_platform = true;
+#else
+	static constexpr bool native_platform = false;
+#endif
+	CompletionPolicy policy_;
+	int setup_error_ = 0;
 	int queue_ = -1;
 	std::thread worker_;
 	std::binary_semaphore work_{0};

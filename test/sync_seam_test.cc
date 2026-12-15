@@ -387,7 +387,7 @@ void timing_calls(const std::filesystem::path &base) {
 	c::NativeQueue queue;
 #elif defined(__linux__)
 	std::vector<c::Kind> kinds{c::Kind::Sync, c::Kind::SyncData, c::Kind::DirectorySync};
-	c::NativeQueue queue(kronuz::journal::LinuxCompletionPolicy::Fallback);
+	c::NativeQueue queue(kronuz::journal::CompletionPolicy::Fallback);
 #else
 	std::vector<c::Kind> kinds{c::Kind::Sync, c::Kind::SyncData, c::Kind::DirectorySync};
 	c::NativeQueue queue;
@@ -428,7 +428,7 @@ void timing_native(const std::filesystem::path &base) {
 #ifdef __linux__
 	kronuz::journal::LinuxCompletionHooks hooks;
 	hooks.inspect = &corrupt_hook;
-	c::NativeQueue queue(kronuz::journal::LinuxCompletionPolicy::Automatic, hooks);
+	c::NativeQueue queue(kronuz::journal::CompletionPolicy::Automatic, hooks);
 	if (!queue.native_available()) {
 		const char *opt_out = std::getenv("COMPLETION_TEST_NO_IO_URING");
 		if (opt_out && std::string_view(opt_out) == "1") {

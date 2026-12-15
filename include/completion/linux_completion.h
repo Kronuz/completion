@@ -39,8 +39,6 @@
 #include <utility>
 
 namespace kronuz::journal {
-enum class LinuxCompletionPolicy { Automatic, RequireNative, Fallback };
-
 // Optional kernel-call seam for deterministic ownership fault schedules.
 // Production uses the system calls directly. Hooks must obey syscall semantics.
 struct LinuxCompletionHooks {
@@ -53,20 +51,20 @@ struct LinuxCompletionHooks {
 // the fallback worker performs the existing validated IO without mutating state.
 class LinuxCompletionQueue {
   public:
-	explicit LinuxCompletionQueue(LinuxCompletionPolicy policy = LinuxCompletionPolicy::Automatic,
+	explicit LinuxCompletionQueue(CompletionPolicy policy = CompletionPolicy::Automatic,
 								  LinuxCompletionHooks hooks = {})
 		: hooks_(hooks) {
 		wake_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 		if (wake_ < 0)
 			detail::system_failure("create IO eventfd");
 		try {
-			if (policy != LinuxCompletionPolicy::Fallback) {
+			if (policy != CompletionPolicy::Fallback) {
 				try {
 					setup();
 				} catch (const std::system_error &error) {
 					setup_error_ = error.code().value();
 					retire_ring();
-					if (policy == LinuxCompletionPolicy::RequireNative)
+					if (policy == CompletionPolicy::RequireNative)
 						throw;
 				}
 			}

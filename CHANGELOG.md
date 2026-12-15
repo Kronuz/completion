@@ -6,6 +6,21 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-15
+
+### Changed
+
+- **One `CompletionPolicy` for both native queues.** `LinuxCompletionPolicy` is renamed
+  `CompletionPolicy` (in `completion.h`), and `BsdCompletionQueue` now takes it too, with
+  `native_available()` and `setup_error()` as on Linux. On FreeBSD, `Fallback` runs every
+  primitive on the worker and never calls `aio_*`, so a host can honour a fallback-only storage
+  setting and a test can bound the worker's writes with `RLIMIT_FSIZE` (FreeBSD's AIO daemons are
+  kernel threads that never see it). `RequireNative` completes a refused AIO admission with its
+  error instead of falling back; on macOS, which has no backend, it throws
+  `std::system_error(ENOTSUP)`. `Automatic`, the default, is the previous behavior. Callers
+  rename `LinuxCompletionPolicy` to `CompletionPolicy`; `test/policy_test.cc` checks each policy
+  by its counters.
+
 ## 2026-12-08
 
 ### Changed

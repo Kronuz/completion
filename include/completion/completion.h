@@ -25,6 +25,11 @@
 #include <array>
 
 namespace kronuz::journal {
+// Which backend a native queue runs its native-capable primitives on: Automatic prefers the
+// kernel's (io_uring, FreeBSD AIO) and falls back to the worker; RequireNative refuses instead
+// of falling back; Fallback runs every primitive on the worker and never touches the kernel's.
+enum class CompletionPolicy { Automatic, RequireNative, Fallback };
+
 struct CompletionStats {
 	std::uint64_t native_submitted = 0, native_completed = 0, native_rejected = 0;
 	std::uint64_t fallback_submitted = 0, fallback_completed = 0;

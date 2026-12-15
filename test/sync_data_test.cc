@@ -196,7 +196,7 @@ void native_ring(const std::filesystem::path &base) {
 	std::shared_ptr<c::File> file = io.create_exclusive("turn-log");
 	kronuz::journal::LinuxCompletionHooks hooks;
 	hooks.inspect = &inspect_hook;
-	kronuz::journal::LinuxCompletionQueue queue(kronuz::journal::LinuxCompletionPolicy::Automatic, hooks);
+	kronuz::journal::LinuxCompletionQueue queue(kronuz::journal::CompletionPolicy::Automatic, hooks);
 	if (!queue.native_available()) {
 		const char *opt_out = std::getenv("COMPLETION_TEST_NO_IO_URING");
 		if (opt_out && std::string_view(opt_out) == "1") {
