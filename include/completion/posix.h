@@ -298,6 +298,7 @@ public:
 		do { result = sync_calls_.issue(call, fd); } while (result < 0 && errno == EINTR);
 		if (result < 0) { detail::system_failure("flush journal device"); }
 	}
+	bool syncs_need_device_flush() const noexcept override { return kronuz::journal::syncs_need_device_flush(sync_calls_.mode); }
 
 private:
 	void reseam(const detail::SyncSeam& seam) { sync_calls_.seam = detail::intern_sync_seam(seam); }

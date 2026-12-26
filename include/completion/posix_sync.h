@@ -95,6 +95,12 @@ constexpr SyncCall sync_call(SyncSite site, FlushMode mode, SyncPlatform platfor
 	}
 	return SyncCall::fsync;
 }
+// Whether flush_device() makes durable what a sync in `mode` may leave only in the drive's write
+// cache: macOS plain. macOS full syncs are F_FULLFSYNC, Linux's fsync reaches the medium, and
+// elsewhere the flush is the same fsync, so there it adds nothing.
+constexpr bool syncs_need_device_flush(FlushMode mode, SyncPlatform platform = host_sync_platform) noexcept {
+	return platform == SyncPlatform::macos && mode == FlushMode::plain;
+}
 // Whether a batch in `batch` mode would sync a `file`-mode file with a weaker call than the file's
 // own File::sync (macOS: a full file in a plain batch). Such a file syncs itself.
 constexpr bool batch_weakens(FlushMode file, FlushMode batch, SyncPlatform platform = host_sync_platform) noexcept {

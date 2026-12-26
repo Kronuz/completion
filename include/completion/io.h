@@ -279,6 +279,10 @@ public:
 	// guaranteed there. Throws std::system_error as sync_directory() does; a failed flush is
 	// never replaced by a weaker call. Synchronous. Details: docs/mechanisms/flush-mode.md.
 	virtual void flush_device() = 0;
+	// Whether a sync may leave its writes only in the drive's cache, so they survive a power loss
+	// only after flush_device(). PosixIO answers by its mode (posix_sync.h). An IO that does not say
+	// answers true, so a caller that skips the flush on false never skips one it needs. A wrapper forwards.
+	virtual bool syncs_need_device_flush() const noexcept { return true; }
 	// Durable is the backend's promise: PosixIO's FlushMode::plain on macOS survives a crash, not
 	// a power loss (posix_sync.h).
 	// Makes every file durable, as File::sync on each would; a backend may share one

@@ -106,6 +106,7 @@ class IO final : public c::IO {
 	void remove(std::string_view name) override { backend->remove(name); }
 	void sync_directory() override { backend->sync_directory(); }
 	void flush_device() override { backend->flush_device(); }
+	bool syncs_need_device_flush() const noexcept override { return backend->syncs_need_device_flush(); }
 	std::shared_ptr<c::PosixIO> backend;
 	Probe &probe;
 	bool close_capability = true;

@@ -6,6 +6,16 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-26
+
+### Added
+
+- **`syncs_need_device_flush`: whether a sync leaves data only in the drive's cache.**
+  `syncs_need_device_flush(FlushMode, SyncPlatform)` (`posix_sync.h`, beside `sync_call`) is true
+  for macOS plain only; `IO::syncs_need_device_flush()` exposes it, defaults to true, and `PosixIO`
+  answers by its mode. A caller that skips `flush_device()` on false skips it only where it adds
+  nothing; a wrapper `IO` forwards the query.
+
 ## 2026-12-15
 
 ### Changed

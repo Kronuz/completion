@@ -35,6 +35,18 @@ The cost per call is measured below ("Cost").
 
 The Linux and FreeBSD rows are read from kernel sources (Linux master, FreeBSD main), not measured on a device; the tests prove which call is issued, not what the device did. `PosixIO` is the one implementation: the thread pool, the io_uring ring and the FreeBSD AIO queue run `IO` methods and have no primitive of their own for it, so the call blocks the thread that makes it. A failed `F_FULLFSYNC` or `syncfs` is never replaced by `fsync` (`flush_device_refusal` on macOS). The call is timed like every sync: one `SyncRun::call` pair around it, on the caller's thread (`sync-timing.md`; `timing_flush_device`). On Linux the test seam records `syncfs` (`replace_sync_calls`' fourth argument; `sync_calls_test` expects `syncfs:dir`).
 
+## `syncs_need_device_flush`: when the flush adds anything
+
+`syncs_need_device_flush(mode, platform)` (`posix_sync.h`, beside `sync_call`) is the one place that says whether `flush_device()` makes durable what a sync in `mode` may leave only in the drive's cache. `IO::syncs_need_device_flush()` (`io.h`) exposes it: `PosixIO` answers by its mode, an `IO` that does not say answers true (a caller that skips the flush on false never skips one it needs), and a wrapper forwards.
+
+| Platform | plain | full |
+|---|---|---|
+| macOS | true: `fsync` and `F_BARRIERFSYNC` leave data in the drive's cache | false: every sync is `F_FULLFSYNC` |
+| Linux | false: `fsync` reaches the medium | false |
+| FreeBSD and others | false: the flush is the same `fsync` | false |
+
+`table_rows` in `test/sync_primitives_test.cc` holds it as static_asserts; `device_flush_query` checks `PosixIO` in each mode.
+
 ## Never degrade
 
 Full mode has no fallback. An `F_FULLFSYNC` that fails, with `ENOTSUP`, `ENOTTY` or any other errno, fails the call with that errno, and no `fsync` follows it (`full_refusal` in `test/sync_calls_test.cc`, every call site and the creation of `owner.lock`). Plain mode's barrier falls back to `F_FULLFSYNC` where the filesystem lacks the call (`commit-barriers.md`, "Fail closed"): stronger, never weaker.

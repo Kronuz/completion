@@ -337,6 +337,15 @@ void table_rows() {
 		}
 	}
 	check(wrong == 0, "sync_call matches the table at every site, mode and platform");
+	// Only macOS plain syncs leave data in the drive's cache; the query is one function of mode and platform.
+	using kronuz::journal::syncs_need_device_flush;
+	static_assert(syncs_need_device_flush(c::FlushMode::plain, Platform::macos));
+	static_assert(!syncs_need_device_flush(c::FlushMode::full, Platform::macos));
+	static_assert(!syncs_need_device_flush(c::FlushMode::plain, Platform::linux_kernel));
+	static_assert(!syncs_need_device_flush(c::FlushMode::full, Platform::linux_kernel));
+	static_assert(!syncs_need_device_flush(c::FlushMode::plain, Platform::other));
+	static_assert(!syncs_need_device_flush(c::FlushMode::full, Platform::other));
+	static_assert(syncs_need_device_flush(c::FlushMode::plain) == (kronuz::journal::host_sync_platform == Platform::macos));
 	using kronuz::journal::batch_weakens;
 	check(batch_weakens(full, plain, Platform::macos), "macOS: a plain batch would weaken a full file");
 	check(!batch_weakens(plain, full, Platform::macos) && !batch_weakens(full, full, Platform::macos) && !batch_weakens(plain, plain, Platform::macos),
@@ -353,6 +362,19 @@ void table_rows() {
 // bytes hold one.
 static_assert(!std::is_default_constructible_v<c::FlushMode>);
 static_assert(c::FlushMode::plain != c::FlushMode::Value{} && c::FlushMode::full != c::FlushMode::Value{});
+// PosixIO in each mode, and an IO that does not say, answer the query.
+void device_flush_query(const std::filesystem::path &base) {
+	using kronuz::journal::syncs_need_device_flush;
+	for (c::FlushMode mode : {c::FlushMode::plain, c::FlushMode::full}) {
+		Fixture f(base / "query", mode);
+		const bool want = syncs_need_device_flush(mode);
+		const c::IO &io = *f.io;
+		check(io.syncs_need_device_flush() == want, "PosixIO answers syncs_need_device_flush by its mode");
+		check(want == (mode == c::FlushMode::plain && kronuz::journal::host_sync_platform == kronuz::journal::SyncPlatform::macos),
+			"only a plain PosixIO on macOS needs the device flush");
+	}
+}
+
 void flush_mode_values(const std::filesystem::path &base) {
 	auto refused = [](auto &&body) {
 		try { body(); } catch (const std::invalid_argument &) { return true; }
@@ -604,6 +626,7 @@ int main(int argc, char **argv) {
 	std::filesystem::remove_all(base);
 	std::filesystem::create_directory(base);
 	table_rows();
+	device_flush_query(base);
 	flush_mode_values(base);
 	for (c::FlushMode mode : {c::FlushMode::plain, c::FlushMode::full}) {
 		sequences(base, mode);
