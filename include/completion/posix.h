@@ -191,14 +191,14 @@ public:
 	std::unique_ptr<File> make_closed_file() override { return control<ReusableFile>(*this); }
 	void create_exclusive_into(std::string_view name, File& destination) override {
 		auto &target = file_destination(destination);
-		target.install(open_file(name, Opening::create));
+		target.install(open_file(name, true));
 	}
 	std::unique_ptr<DirectoryCursor> make_closed_cursor() override { return control<ReusableCursor>(*this); }
 	void open_existing_into(std::string_view name, File& destination) override {
-		file_destination(destination).install(open_file(name, Opening::existing));
+		file_destination(destination).install(open_file(name, false));
 	}
 	void open_existing_read_only_into(std::string_view name, File& destination) override {
-		file_destination(destination).install(open_file(name, Opening::existing, true));
+		file_destination(destination).install(open_file(name, false, true));
 	}
 	bool open_reclaim_candidate_into(std::string_view name, File& destination) override {
 		return reclaim_into(name, destination, false);
@@ -214,9 +214,9 @@ public:
 		if (!directory) { auto error = errno; ::close(fd); errno = error; detail::system_failure("create reusable scan cursor"); }
 		target.install(directory);
 	}
-	std::unique_ptr<File> open_existing(std::string_view name) override { return file(name, Opening::existing); }
-	std::unique_ptr<File> open_existing_read_only(std::string_view name) override { return file(name, Opening::existing, true); }
-	std::unique_ptr<File> create_exclusive(std::string_view name) override { return file(name, Opening::create); }
+	std::unique_ptr<File> open_existing(std::string_view name) override { return file(name, false); }
+	std::unique_ptr<File> open_existing_read_only(std::string_view name) override { return file(name, false, true); }
+	std::unique_ptr<File> create_exclusive(std::string_view name) override { return file(name, true); }
 	void replace(std::string_view source, std::string_view destination) override {
 		detail::PosixName from(source), to(destination);
 		if (::renameat(directory_, from.c_str(), directory_, to.c_str())) { detail::system_failure("replace journal manifest"); }
@@ -320,8 +320,6 @@ private:
 		}
 		return fds;
 	}
-	// What open_file opens: a new name, an existing one, or a reclamation candidate.
-	enum class Opening { create, existing, candidate };
 	// Whether the name holds a reclamation candidate (detail::reclaimable_file); absent is false.
 	bool reclaimable(const detail::PosixName& component) {
 		struct stat status{};
@@ -332,7 +330,7 @@ private:
 	}
 	bool reclaim_into(std::string_view name, File& destination, bool read_only) {
 		auto &target = file_destination(destination);
-		const int fd = open_file(name, Opening::candidate, read_only);
+		const int fd = open_file(name, false, read_only, true);
 		if (fd < 0) { return false; }
 		target.install(fd);
 		return true;
@@ -340,7 +338,7 @@ private:
 	// The candidate is opened before its control: a refused one allocates nothing, and an
 	// allocation failure closes a file that existed before.
 	std::unique_ptr<File> reclaim(std::string_view name, bool read_only) {
-		const int fd = open_file(name, Opening::candidate, read_only);
+		const int fd = open_file(name, false, read_only, true);
 		if (fd < 0) { return nullptr; }
 		try {
 			auto result = control<detail::PosixFile>(-1, sync_calls_);
@@ -451,7 +449,7 @@ private:
 		if (directory) { lock_exclusive(directory_, "lock journal directory", "directories"); }
 		if (file) {
 			const bool create = options.owner_file == OwnerFile::create_exclusive;
-			owner->hold_file(open_file("owner.lock", create ? Opening::create : Opening::existing));
+			owner->hold_file(open_file("owner.lock", create));
 			lock_exclusive(owner->fd(), "lock journal owner", "files");
 			owner_fd_.store(owner->fd());
 			if (create) { detail::file_sync(owner->fd(), sync_calls_, SyncSite::file); }
@@ -475,11 +473,10 @@ private:
 	}
 	// An existing name whose opened inode has no link left was renamed over after openat: it is
 	// opened again after a pause, at most detail::moved_name_reopens times (docs/mechanisms/open-existing.md).
-	// A candidate is -1 unless its name and then its descriptor pass detail::reclaimable_file; a
-	// failed open of one is -1 when the name no longer passes.
-	int open_file(std::string_view name, Opening opening, bool read_only = false) {
+	// A reclamation candidate is -1 unless its name and then its descriptor pass
+	// detail::reclaimable_file; a failed open of one is -1 when the name no longer passes.
+	int open_file(std::string_view name, bool create, bool read_only = false, bool candidate = false) {
 		detail::PosixName component(name);
-		const bool create = opening == Opening::create, candidate = opening == Opening::candidate;
 		if (candidate && !reclaimable(component)) { return -1; }
 		int flags = (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 		if (create) { flags |= O_CREAT | O_EXCL; }
@@ -523,9 +520,9 @@ private:
 			detail::moved_name_pause(reopens);
 		}
 	}
-	std::unique_ptr<File> file(std::string_view name, Opening opening, bool read_only = false) {
+	std::unique_ptr<File> file(std::string_view name, bool create, bool read_only = false) {
 		auto result = control<detail::PosixFile>(-1, sync_calls_);
-		result->install(open_file(name, opening, read_only));
+		result->install(open_file(name, create, read_only));
 		return result;
 	}
 	template <class T, class... Args> std::unique_ptr<T> control(Args&&... args) {
