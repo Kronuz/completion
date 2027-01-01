@@ -22,7 +22,8 @@
 
 // An open of an existing name that races a rename over it opens the name's current inode
 // (docs/mechanisms/open-existing.md): a reader beside a replacing writer, the reopen bound by a
-// seam that moves the name at every open, and each refusal that stays a breach.
+// seam that moves the name at every open (ESTALE), an absent name (ENOENT), and each refusal that
+// stays a breach.
 #include "completion/posix.h"
 #include <algorithm>
 #include <atomic>
@@ -211,7 +212,7 @@ struct Mover {
 	}
 };
 
-// A2: every reopen sees st_nlink == 0; after the bound the open throws system_error(ENOENT).
+// A2: every reopen sees st_nlink == 0; after the bound the open throws system_error(ESTALE).
 void bound(const fs::path& root) {
 	fs::create_directories(root / "bound");
 	j::PosixIO io(root / "bound", options);
@@ -220,12 +221,12 @@ void bound(const fs::path& root) {
 		const std::string how = read_only ? "read-only" : "read-write";
 		Mover always{1 << 30};
 		io.replace_opened(&Mover::call, &always);
-		bool enoent = false, other = false, opened = false;
+		bool estale = false, other = false, opened = false;
 		try { open(io, "n", read_only); opened = true; }
-		catch (const std::system_error& error) { enoent = error.code() == std::error_code(ENOENT, std::generic_category()); other = !enoent; }
+		catch (const std::system_error& error) { estale = error.code() == std::error_code(ESTALE, std::generic_category()); other = !estale; }
 		catch (const std::exception&) { other = true; }
 		check(!opened, how + ": a name that moves at every open is not opened (opens: " + std::to_string(always.opens) + ")");
-		check(enoent && !other, how + ": it throws std::system_error(ENOENT), not the ownership refusal");
+		check(estale && !other, how + ": it throws std::system_error(ESTALE), not ENOENT or the ownership refusal");
 		check(always.opens == j::detail::moved_name_reopens + 1, how + ": after 1 + moved_name_reopens opens, got " + std::to_string(always.opens));
 
 		// A name moved at every open up to the bound opens its last version.
@@ -253,6 +254,31 @@ void refuses_both(j::IO& io, const std::string& name, const std::string& what) {
 void unlink_name(int directory, const char* name, void* context) {
 	++*static_cast<int*>(context);
 	check(::unlinkat(directory, name, 0) == 0, "seam unlinks the created name");
+}
+
+// The errno of the system_error `action` throws, or 0 if it throws none (or throws another kind).
+template <class F> int errno_of(F&& action) {
+	try { action(); } catch (const std::system_error& error) {
+		return error.code().category() == std::generic_category() ? error.code().value() : -1;
+	} catch (...) { return -2; }
+	return 0;
+}
+// An existing-name open of an absent name is ENOENT, in both modes; so is a name that moved once
+// and was then removed (the reopen's openat finds nothing). Neither is the give-up's ESTALE.
+void absent(const fs::path& root) {
+	fs::create_directories(root / "absent");
+	j::PosixIO io(root / "absent", options);
+	for (bool read_only : {false, true}) {
+		const std::string how = read_only ? "read-only" : "read-write";
+		check(errno_of([&] { open(io, "missing", read_only); }) == ENOENT, how + ": an absent name throws ENOENT");
+		put(io, "vanishing", version_bytes(1));
+		int unlinks = 0;
+		io.replace_opened(&unlink_name, &unlinks);
+		const int got = errno_of([&] { open(io, "vanishing", read_only); });
+		io.replace_opened(nullptr);
+		check(unlinks == 1, how + ": the seam removed the name at the first open only, got " + std::to_string(unlinks));
+		check(got == ENOENT, how + ": a name removed under the open throws ENOENT, got errno " + std::to_string(got));
+	}
 }
 
 // A3: every refusal other than a moved name stays.
@@ -315,6 +341,7 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "window") { unpaused_window(root); }
 	if (only.empty() || only == "race") { open_beside_replace(root); }
 	if (only.empty() || only == "bound") { bound(root); }
+	if (only.empty() || only == "absent") { absent(root); }
 	if (only.empty() || only == "refusals") { refusals(root); }
 	fs::remove_all(root);
 	std::cout << "open_replaced: ok\n";

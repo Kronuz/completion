@@ -24,7 +24,7 @@
 // A reclamation candidate is kept only if the descriptor it opened passes every check the name
 // did (detail::reclaimable_file): the opened-file seam changes or swaps the candidate at its
 // first open, and each reclaim form refuses by value, closes what it opened, and still reclaims
-// a valid candidate with its content.
+// a valid candidate with its content; a refused `_into` leaves its destination closed and reusable.
 #include "completion/posix.h"
 #include <cstdio>
 #include <cstdlib>
@@ -234,6 +234,50 @@ void valid_candidates(const fs::path& root) {
 	}
 	std::cout << "an absent name: refused in every form\n";
 }
+bool closed(j::File& file) { return dynamic_cast<j::detail::PosixFile&>(file).native_handle() < 0; }
+
+// A2: a refused `_into` reclaim (an absent name, or a candidate that fails on its descriptor)
+// leaves its destination closed and reusable: the same destination then opens a valid name,
+// reads its content, closes, and is reclaimed into again.
+void refused_into_destination(const fs::path& root) {
+	Case c(root, "into");
+	put(*c.io, "good", "proof");
+	put(*c.io, "other", "second");
+	for (const auto& form : forms) {
+		if (!form.into) { continue; }
+		const auto reclaim_into = [&](const std::string& name, j::File& destination) {
+			return form.read_only ? c.io->open_reclaim_candidate_read_only_into(name, destination) : c.io->open_reclaim_candidate_into(name, destination);
+		};
+		const auto reopen = [&](j::File& destination) {
+			form.read_only ? c.io->open_existing_read_only_into("good", destination) : c.io->open_existing_into("good", destination);
+		};
+		for (const char* why : {"absent", "descriptor"}) {
+			const std::string label = std::string(form.label) + " refused as " + why;
+			auto file = c.io->make_closed_file();
+			check(closed(*file), label + ": a fresh destination is closed");
+			const int free_before = lowest_free_descriptor();
+			Swap swap;
+			if (std::string(why) == "descriptor") {
+				put(*c.io, "refused", "proof");
+				swap.act = [](int directory, const char* opened) { chmod_opened(directory, opened, 0400); };
+				c.io->replace_opened(&at_first_open, &swap);
+			}
+			const bool got = reclaim_into(std::string(why) == "absent" ? "absent" : "refused", *file);
+			c.io->replace_opened(nullptr);
+			check(!got, label + ": the reclaim returns false");
+			check(closed(*file), label + ": the destination stays closed");
+			check(lowest_free_descriptor() == free_before, label + ": no descriptor stayed open");
+			reopen(*file);
+			check(!closed(*file) && contents(*file) == "proof", label + ": the destination opens a valid name and reads it");
+			file->close();
+			check(closed(*file), label + ": it closes again");
+			check(reclaim_into("other", *file) && contents(*file) == "second", label + ": and takes a valid reclaim");
+			file->close();
+			if (std::string(why) == "descriptor") { c.io->remove("refused"); }
+		}
+	}
+	std::cout << "a refused _into reclaim: its destination stays closed and reusable\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -248,6 +292,7 @@ int main(int argc, char** argv) {
 	mode_after_name_check(root);
 	other_swaps(root);
 	valid_candidates(root);
+	refused_into_destination(root);
 	fs::remove_all(root);
 	std::cout << "reclaim_descriptor: ok\n";
 	return 0;

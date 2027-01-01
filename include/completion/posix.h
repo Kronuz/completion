@@ -515,7 +515,7 @@ private:
 			::close(fd);
 			if (refused) { return -1; }
 			if (reopens == detail::moved_name_reopens) {
-				throw std::system_error(ENOENT, std::generic_category(), "open existing journal file: the name kept moving");
+				throw std::system_error(ESTALE, std::generic_category(), "open existing journal file: the name kept moving");
 			}
 			detail::moved_name_pause(reopens);
 		}

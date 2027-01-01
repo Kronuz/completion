@@ -8,6 +8,15 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ## 2027-01-01
 
+### Changed
+
+- **An existing name that kept moving fails with `ESTALE`, not `ENOENT`.** The give-up of
+  `open_existing`, `open_existing_read_only` and the other existing-name opens, after
+  `detail::moved_name_reopens` reopens (17 opens in all) that each found the name renamed over,
+  throws `std::system_error(ESTALE, std::generic_category())`. An absent name, or one removed
+  under the open, keeps `ENOENT`, so a caller can retry the first and treat the second as missing.
+  Nothing else about the open changes.
+
 ### Fixed
 
 - **A reclaimed file is checked on the descriptor it opened.** `open_reclaim_candidate`,
@@ -30,7 +39,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   `open_existing`, `open_existing_read_only` and the other existing-name opens close it and
   open the name again after a pause (1 µs doubling, 65.5 ms in all), at most
   `detail::moved_name_reopens` (16) times, then throw
-  `std::system_error(ENOENT)`; before, they threw the ownership `std::runtime_error`. Every
+  `std::system_error(ENOENT)` (`ESTALE` from 2027-01-01); before, they threw the ownership `std::runtime_error`. Every
   other refusal is unchanged (another uid, a `0022` mode, a hard link, not a regular file,
   another device, and `st_nlink == 0` on a create). `PosixIO::replace_opened` is a test seam
   run after each `openat`. See `docs/mechanisms/open-existing.md`.
