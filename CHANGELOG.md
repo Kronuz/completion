@@ -6,6 +6,21 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#completion) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2027-01-01
+
+### Fixed
+
+- **A reclaimed file is checked on the descriptor it opened.** `open_reclaim_candidate`,
+  `open_reclaim_candidate_read_only` and their `_into` forms check the name by `fstatat`, open
+  it, and keep the descriptor only if its `fstat` passes the same rule
+  (`detail::reclaimable_file`: a regular file of this uid, one link, not `0022`, mode `0600`, the
+  directory's device). Before, the descriptor faced only the ownership rule, so a candidate
+  changed or renamed over between the two calls was reclaimed at mode `0400`, `0200` or `0444`.
+  A candidate that fails on its descriptor, or whose open fails on a name that no longer passes
+  (absent, a symlink, a mode it cannot open), is refused with `false` or null, as the name check
+  refuses it; before, a hard link, a `0022` mode or a vanished name there threw. A reclaim that
+  found the name renamed over reopens it, as every existing-name open does.
+
 ## 2026-12-31
 
 ### Fixed

@@ -108,10 +108,19 @@ inline void moved_name_pause(int reopens) {
 	struct timespec pause{0, 1000L << std::clamp(reopens, 0, moved_name_reopens - 1)};
 	::nanosleep(&pause, nullptr);
 }
+// Whether an inode is a journal file this process may own: regular, its uid, one link, not
+// group- or other-writable.
+inline bool ownable_file(const struct stat& status) {
+	return S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && status.st_nlink == 1 && !(status.st_mode & 0022);
+}
 inline void validate_file(const struct stat& status) {
-	if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 || (status.st_mode & 0022)) {
+	if (!ownable_file(status)) {
 		throw std::runtime_error("journal file requires exclusive ownership and a singly linked regular inode");
 	}
+}
+// Whether an inode is a reclamation candidate: ownable, mode 0600 and on the directory's device.
+inline bool reclaimable_file(const struct stat& status, dev_t device) {
+	return ownable_file(status) && (status.st_mode & 0600) == 0600 && status.st_dev == device;
 }
 inline EntryInspection inspect_status(const struct stat& status) {
 	if (status.st_size < 0 || status.st_blocks < 0 ||

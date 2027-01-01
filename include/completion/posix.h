@@ -191,14 +191,14 @@ public:
 	std::unique_ptr<File> make_closed_file() override { return control<ReusableFile>(*this); }
 	void create_exclusive_into(std::string_view name, File& destination) override {
 		auto &target = file_destination(destination);
-		target.install(open_file(name, true));
+		target.install(open_file(name, Opening::create));
 	}
 	std::unique_ptr<DirectoryCursor> make_closed_cursor() override { return control<ReusableCursor>(*this); }
 	void open_existing_into(std::string_view name, File& destination) override {
-		file_destination(destination).install(open_file(name, false));
+		file_destination(destination).install(open_file(name, Opening::existing));
 	}
 	void open_existing_read_only_into(std::string_view name, File& destination) override {
-		file_destination(destination).install(open_file(name, false, true));
+		file_destination(destination).install(open_file(name, Opening::existing, true));
 	}
 	bool open_reclaim_candidate_into(std::string_view name, File& destination) override {
 		return reclaim_into(name, destination, false);
@@ -214,9 +214,9 @@ public:
 		if (!directory) { auto error = errno; ::close(fd); errno = error; detail::system_failure("create reusable scan cursor"); }
 		target.install(directory);
 	}
-	std::unique_ptr<File> open_existing(std::string_view name) override { return file(name, false); }
-	std::unique_ptr<File> open_existing_read_only(std::string_view name) override { return file(name, false, true); }
-	std::unique_ptr<File> create_exclusive(std::string_view name) override { return file(name, true); }
+	std::unique_ptr<File> open_existing(std::string_view name) override { return file(name, Opening::existing); }
+	std::unique_ptr<File> open_existing_read_only(std::string_view name) override { return file(name, Opening::existing, true); }
+	std::unique_ptr<File> create_exclusive(std::string_view name) override { return file(name, Opening::create); }
 	void replace(std::string_view source, std::string_view destination) override {
 		detail::PosixName from(source), to(destination);
 		if (::renameat(directory_, from.c_str(), directory_, to.c_str())) { detail::system_failure("replace journal manifest"); }
@@ -320,23 +320,34 @@ private:
 		}
 		return fds;
 	}
-	// Whether `name` is a regular file this process owns, alone on its link and on the directory's device.
-	bool reclaimable(std::string_view name) {
-		detail::PosixName component(name); struct stat status{};
+	// What open_file opens: a new name, an existing one, or a reclamation candidate.
+	enum class Opening { create, existing, candidate };
+	// Whether the name holds a reclamation candidate (detail::reclaimable_file); absent is false.
+	bool reclaimable(const detail::PosixName& component) {
+		struct stat status{};
 		if (::fstatat(directory_, component.c_str(), &status, AT_SYMLINK_NOFOLLOW)) {
 			if (errno == ENOENT) { return false; } detail::system_failure("inspect reclamation candidate");
 		}
-		return S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && status.st_nlink == 1 && !(status.st_mode & 0022) &&
-			(status.st_mode & 0600) == 0600 && status.st_dev == device_;
+		return detail::reclaimable_file(status, device_);
 	}
 	bool reclaim_into(std::string_view name, File& destination, bool read_only) {
 		auto &target = file_destination(destination);
-		if (!reclaimable(name)) { return false; }
-		target.install(open_file(name, false, read_only));
+		const int fd = open_file(name, Opening::candidate, read_only);
+		if (fd < 0) { return false; }
+		target.install(fd);
 		return true;
 	}
+	// The candidate is opened before its control: a refused one allocates nothing, and an
+	// allocation failure closes a file that existed before.
 	std::unique_ptr<File> reclaim(std::string_view name, bool read_only) {
-		return reclaimable(name) ? file(name, false, read_only) : nullptr;
+		const int fd = open_file(name, Opening::candidate, read_only);
+		if (fd < 0) { return nullptr; }
+		try {
+			auto result = control<detail::PosixFile>(-1, sync_calls_);
+			result->install(fd);
+			return result;
+		}
+		catch (...) { ::close(fd); throw; }
 	}
 #ifdef __APPLE__
 	// True when the directory's device was ordered by a barrier that did not flush.
@@ -440,7 +451,7 @@ private:
 		if (directory) { lock_exclusive(directory_, "lock journal directory", "directories"); }
 		if (file) {
 			const bool create = options.owner_file == OwnerFile::create_exclusive;
-			owner->hold_file(open_file("owner.lock", create));
+			owner->hold_file(open_file("owner.lock", create ? Opening::create : Opening::existing));
 			lock_exclusive(owner->fd(), "lock journal owner", "files");
 			owner_fd_.store(owner->fd());
 			if (create) { detail::file_sync(owner->fd(), sync_calls_, SyncSite::file); }
@@ -464,15 +475,23 @@ private:
 	}
 	// An existing name whose opened inode has no link left was renamed over after openat: it is
 	// opened again after a pause, at most detail::moved_name_reopens times (docs/mechanisms/open-existing.md).
-	int open_file(std::string_view name, bool create, bool read_only = false) {
+	// A candidate is -1 unless its name and then its descriptor pass detail::reclaimable_file; a
+	// failed open of one is -1 when the name no longer passes.
+	int open_file(std::string_view name, Opening opening, bool read_only = false) {
 		detail::PosixName component(name);
+		const bool create = opening == Opening::create, candidate = opening == Opening::candidate;
+		if (candidate && !reclaimable(component)) { return -1; }
 		int flags = (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 		if (create) { flags |= O_CREAT | O_EXCL; }
 		for (int reopens = 0;; ++reopens) {
 			int fd;
 			do { fd = ::openat(directory_, component.c_str(), flags, 0600); } while (fd < 0 && errno == EINTR);
-			if (fd < 0) { detail::system_failure(create ? "create journal file" : "open existing journal file"); }
-			bool moved = false;
+			if (fd < 0) {
+				const int error = errno;
+				if (candidate && !reclaimable(component)) { return -1; }
+				throw std::system_error(error, std::generic_category(), create ? "create journal file" : "open existing journal file");
+			}
+			bool moved = false, refused = false;
 			try {
 				if (opened_) { opened_(directory_, component.c_str(), opened_context_); }
 				// Artifact readers may run under a different UID in a system service.
@@ -487,23 +506,26 @@ private:
 				struct stat status{};
 				if (::fstat(fd, &status)) { detail::system_failure("stat journal file"); }
 				moved = !create && status.st_nlink == 0;
-				if (!moved) {
+				if (!moved && candidate) {
+					refused = !detail::reclaimable_file(status, device_);
+				} else if (!moved) {
 					detail::validate_file(status);
 					if (status.st_dev != device_) { throw std::runtime_error("journal file must share its directory's device"); }
 				}
 			}
 			catch (...) { ::close(fd); throw; }
-			if (!moved) { return fd; }
+			if (!moved && !refused) { return fd; }
 			::close(fd);
+			if (refused) { return -1; }
 			if (reopens == detail::moved_name_reopens) {
 				throw std::system_error(ENOENT, std::generic_category(), "open existing journal file: the name kept moving");
 			}
 			detail::moved_name_pause(reopens);
 		}
 	}
-	std::unique_ptr<File> file(std::string_view name, bool create, bool read_only = false) {
+	std::unique_ptr<File> file(std::string_view name, Opening opening, bool read_only = false) {
 		auto result = control<detail::PosixFile>(-1, sync_calls_);
-		result->install(open_file(name, create, read_only));
+		result->install(open_file(name, opening, read_only));
 		return result;
 	}
 	template <class T, class... Args> std::unique_ptr<T> control(Args&&... args) {
