@@ -13,7 +13,8 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 - **An open of an existing name that races a rename over it reopens the name.** When the
   inode `openat` returned has no link left by its `fstat` (a rename replaced the name),
   `open_existing`, `open_existing_read_only` and the other existing-name opens close it and
-  open the name again, at most `detail::moved_name_reopens` (16) times, then throw
+  open the name again after a pause (1 µs doubling, 65.5 ms in all), at most
+  `detail::moved_name_reopens` (16) times, then throw
   `std::system_error(ENOENT)`; before, they threw the ownership `std::runtime_error`. Every
   other refusal is unchanged (another uid, a `0022` mode, a hard link, not a regular file,
   another device, and `st_nlink == 0` on a create). `PosixIO::replace_opened` is a test seam

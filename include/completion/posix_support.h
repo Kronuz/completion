@@ -39,6 +39,7 @@
 #include <string_view>
 #include <system_error>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace kronuz::journal {
@@ -101,6 +102,12 @@ private:
 // How many times an open of an existing name reopens it when a rename took the opened inode's
 // only name (docs/mechanisms/open-existing.md); past it the open fails with ENOENT.
 inline constexpr int moved_name_reopens = 16;
+// The pause before reopen `reopens` (from 0): 1 us doubling, 65.5 ms over the bound. Linux moves
+// the name to the new inode only after the filesystem has dropped the old one's link.
+inline void moved_name_pause(int reopens) {
+	struct timespec pause{0, 1000L << std::clamp(reopens, 0, moved_name_reopens - 1)};
+	::nanosleep(&pause, nullptr);
+}
 inline void validate_file(const struct stat& status) {
 	if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 || (status.st_mode & 0022)) {
 		throw std::runtime_error("journal file requires exclusive ownership and a singly linked regular inode");

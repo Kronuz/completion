@@ -463,7 +463,7 @@ private:
 		throw std::system_error(error, std::generic_category(), operation);
 	}
 	// An existing name whose opened inode has no link left was renamed over after openat: it is
-	// opened again, at most detail::moved_name_reopens times (docs/mechanisms/open-existing.md).
+	// opened again after a pause, at most detail::moved_name_reopens times (docs/mechanisms/open-existing.md).
 	int open_file(std::string_view name, bool create, bool read_only = false) {
 		detail::PosixName component(name);
 		int flags = (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
@@ -498,6 +498,7 @@ private:
 			if (reopens == detail::moved_name_reopens) {
 				throw std::system_error(ENOENT, std::generic_category(), "open existing journal file: the name kept moving");
 			}
+			detail::moved_name_pause(reopens);
 		}
 	}
 	std::unique_ptr<File> file(std::string_view name, bool create, bool read_only = false) {

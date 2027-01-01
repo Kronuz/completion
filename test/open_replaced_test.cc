@@ -99,6 +99,7 @@ void open_beside_replace(const fs::path& root) {
 	io.replace_opened(&count_open);
 	const std::string live = "v", staged = "v.staged";
 	put(io, live, version_bytes(0));
+	opened_here = 0;
 	std::atomic<bool> stop{false};
 	std::atomic<std::uint64_t> published{0};
 	std::thread writer([&] {
