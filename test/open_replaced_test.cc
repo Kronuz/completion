@@ -24,6 +24,7 @@
 // (docs/mechanisms/open-existing.md): a reader beside a replacing writer, the reopen bound by a
 // seam that moves the name at every open, and each refusal that stays a breach.
 #include "completion/posix.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -92,46 +93,108 @@ void write_at_name(int directory, const char* name, std::uint64_t v) {
 thread_local std::uint64_t opened_here = 0;
 void count_open(int, const char*, void*) { ++opened_here; }
 
+// A writer that renames each new version over `live` until stopped.
+class Replacer {
+public:
+	Replacer(j::IO& io, const std::string& live) : thread_([&io, live, this] {
+		const auto staged = live + ".staged";
+		for (std::uint64_t v = 1; !stop_.load(std::memory_order_relaxed); ++v) {
+			put(io, staged, version_bytes(v));
+			io.replace(staged, live);
+			published_.store(v, std::memory_order_release);
+		}
+	}) {}
+	~Replacer() { stop(); }
+	std::uint64_t published() const { return published_.load(std::memory_order_acquire); }
+	void stop() { if (thread_.joinable()) { stop_.store(true); thread_.join(); } }
+private:
+	std::atomic<bool> stop_{false};
+	std::atomic<std::uint64_t> published_{0};
+	std::thread thread_;
+};
+bool enough(std::uint64_t opens, const Replacer& writer, std::chrono::steady_clock::time_point until) {
+	return (opens >= 20000 && writer.published() >= 5000) || std::chrono::steady_clock::now() >= until;
+}
+
+// A measurement, checked by nothing: openat and fstat the name back to back, as a reopen without
+// a pause would, beside the writer. A run is the consecutive opens that met st_nlink == 0; each
+// reports its distinct inodes and how many of its opens the name still resolved to (fstatat).
+void unpaused_window(const fs::path& root) {
+	fs::create_directories(root / "window");
+	j::PosixIO io(root / "window", options);
+	put(io, "w", version_bytes(0));
+	const int directory = ::open((root / "window").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	check(directory >= 0, "open the window directory");
+	Replacer writer(io, "w");
+	std::uint64_t opens = 0, moved = 0, runs = 0, longest = 0, longest_inodes = 0, longest_stale = 0, longest_us = 0;
+	std::uint64_t run = 0, run_stale = 0, last_inode = 0, run_inodes = 0;
+	auto run_start = std::chrono::steady_clock::now();
+	const auto until = run_start + std::chrono::seconds(60);
+	while (!enough(opens, writer, until)) {
+		++opens;
+		int fd = ::openat(directory, "w", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0) { continue; }
+		struct stat status{}, named{};
+		const bool got = ::fstat(fd, &status) == 0;
+		::close(fd);
+		if (!got) { continue; }
+		if (status.st_nlink != 0) {
+			if (run) {
+				const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - run_start).count());
+				if (run > longest) { longest = run; longest_inodes = run_inodes; longest_stale = run_stale; longest_us = us; }
+				run = 0;
+			}
+			continue;
+		}
+		++moved;
+		if (!run++) { ++runs; run_inodes = 0; run_stale = 0; last_inode = 0; run_start = std::chrono::steady_clock::now(); }
+		if (static_cast<std::uint64_t>(status.st_ino) != last_inode) { ++run_inodes; last_inode = static_cast<std::uint64_t>(status.st_ino); }
+		if (!::fstatat(directory, "w", &named, AT_SYMLINK_NOFOLLOW) && named.st_ino == status.st_ino) { ++run_stale; }
+	}
+	writer.stop();
+	::close(directory);
+	std::printf("unpaused: %llu opens beside %llu renames: %llu met st_nlink == 0 in %llu runs; longest run %llu opens "
+		"over %llu us, %llu distinct inodes, %llu with the name still on that inode\n",
+		static_cast<unsigned long long>(opens), static_cast<unsigned long long>(writer.published()),
+		static_cast<unsigned long long>(moved), static_cast<unsigned long long>(runs),
+		static_cast<unsigned long long>(longest), static_cast<unsigned long long>(longest_us),
+		static_cast<unsigned long long>(longest_inodes), static_cast<unsigned long long>(longest_stale));
+}
+
 // A1: reads by name beside a writer that renames each new version over it.
 void open_beside_replace(const fs::path& root) {
 	fs::create_directories(root / "race");
 	j::PosixIO io(root / "race", options);
 	io.replace_opened(&count_open);
-	const std::string live = "v", staged = "v.staged";
+	const std::string live = "v";
 	put(io, live, version_bytes(0));
 	opened_here = 0;
-	std::atomic<bool> stop{false};
-	std::atomic<std::uint64_t> published{0};
-	std::thread writer([&] {
-		for (std::uint64_t v = 1; !stop.load(std::memory_order_relaxed); ++v) {
-			put(io, staged, version_bytes(v));
-			io.replace(staged, live);
-			published.store(v, std::memory_order_release);
-		}
-	});
-	std::uint64_t opens = 0, refused = 0, wrong = 0, first_refusal = 0;
+	Replacer writer(io, live);
+	std::uint64_t opens = 0, refused = 0, wrong = 0, first_refusal = 0, longest = 0;
 	std::string refusal;
 	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-	while ((opens < 20000 || published.load() < 5000) && std::chrono::steady_clock::now() < until) {
+	while (!enough(opens, writer, until)) {
 		const bool read_only = opens % 2;
 		++opens;
+		const auto before = opened_here;
 		try {
 			auto file = open(io, live, read_only);
 			const auto seen = contents(*file);
 			std::uint64_t v = 0;
 			if (seen.size() == record_size) { std::memcpy(&v, seen.data(), sizeof v); }
-			if (seen.size() != record_size || v > published.load(std::memory_order_acquire) + 1 || seen != version_bytes(v)) { ++wrong; }
+			if (seen.size() != record_size || v > writer.published() + 1 || seen != version_bytes(v)) { ++wrong; }
 		} catch (const std::exception& error) {
 			if (!refused++) { refusal = error.what(); first_refusal = opens; }
 		}
+		longest = std::max(longest, opened_here - before - 1);
 	}
-	stop.store(true);
-	writer.join();
-	std::printf("race: %llu opens (%llu reopens) beside %llu renames: %llu refused, %llu wrong\n",
+	writer.stop();
+	std::printf("race: %llu opens (%llu reopens, at most %llu in one open) beside %llu renames: %llu refused, %llu wrong\n",
 		static_cast<unsigned long long>(opens), static_cast<unsigned long long>(opened_here - opens),
-		static_cast<unsigned long long>(published.load()), static_cast<unsigned long long>(refused),
-		static_cast<unsigned long long>(wrong));
-	check(opens >= 20000 && published.load() >= 5000, "at least 20000 opens beside 5000 renames within 60 s");
+		static_cast<unsigned long long>(longest), static_cast<unsigned long long>(writer.published()),
+		static_cast<unsigned long long>(refused), static_cast<unsigned long long>(wrong));
+	check(opens >= 20000 && writer.published() >= 5000, "at least 20000 opens beside 5000 renames within 60 s");
 	check(refused == 0, "every open succeeds; open " + std::to_string(first_refusal) + " was refused: " + refusal);
 	check(wrong == 0, "every open reads a version the writer wrote, whole");
 }
@@ -249,6 +312,7 @@ int main(int argc, char** argv) {
 	fs::create_directories(root);
 	fs::permissions(root, fs::perms::owner_all);
 	const std::string only = std::getenv("OPEN_REPLACED_ONLY") ? std::getenv("OPEN_REPLACED_ONLY") : "";
+	if (only.empty() || only == "window") { unpaused_window(root); }
 	if (only.empty() || only == "race") { open_beside_replace(root); }
 	if (only.empty() || only == "bound") { bound(root); }
 	if (only.empty() || only == "refusals") { refusals(root); }
