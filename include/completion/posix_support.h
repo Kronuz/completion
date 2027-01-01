@@ -98,9 +98,10 @@ public:
 private:
 	std::array<char, 256> bytes_;
 };
-inline void validate_file(int fd) {
-	struct stat status{};
-	if (::fstat(fd, &status)) { system_failure("stat journal file"); }
+// How many times an open of an existing name reopens it when a rename took the opened inode's
+// only name (docs/mechanisms/open-existing.md); past it the open fails with ENOENT.
+inline constexpr int moved_name_reopens = 16;
+inline void validate_file(const struct stat& status) {
 	if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 || (status.st_mode & 0022)) {
 		throw std::runtime_error("journal file requires exclusive ownership and a singly linked regular inode");
 	}

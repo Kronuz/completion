@@ -148,6 +148,9 @@ public:
 	using FlockCall = int (*)(int fd, int operation);
 	// A test seam: the flock answer every owner-lock step reports; null is flock.
 	void replace_flock(FlockCall call) noexcept { flock_ = call ? call : &::flock; }
+	using OpenedCall = void (*)(int directory, const char* name, void* context);
+	// A test seam: runs after each openat of a file, before its checks, so a test can move the name; null is none.
+	void replace_opened(OpenedCall call, void* context = nullptr) noexcept { opened_ = call; opened_context_ = context; }
 	// A test seam: the system calls the sync paths issue on this platform; null is the system
 	// call. Call before opening the files it should see: a file keeps the calls it opened with.
 	// macOS: fsync and fcntl (F_FULLFSYNC, F_BARRIERFSYNC); Linux: fsync, fdatasync, the
@@ -459,30 +462,43 @@ private:
 		}
 		throw std::system_error(error, std::generic_category(), operation);
 	}
+	// An existing name whose opened inode has no link left was renamed over after openat: it is
+	// opened again, at most detail::moved_name_reopens times (docs/mechanisms/open-existing.md).
 	int open_file(std::string_view name, bool create, bool read_only = false) {
 		detail::PosixName component(name);
 		int flags = (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 		if (create) { flags |= O_CREAT | O_EXCL; }
-		int fd;
-		do { fd = ::openat(directory_, component.c_str(), flags, 0600); } while (fd < 0 && errno == EINTR);
-		if (fd < 0) { detail::system_failure(create ? "create journal file" : "open existing journal file"); }
-		try {
-			// Artifact readers may run under a different UID in a system service.
-			// Apply the selected read-only sharing mode before Create can succeed;
-			// the stable owner lock always remains private, regardless of umask.
-			if (create) {
-				auto mode = name == "owner.lock" ? 0600u : artifact_mode_;
-				int result;
-				do { result = ::fchmod(fd, mode); } while (result < 0 && errno == EINTR);
-				if (result < 0) { detail::system_failure("set artifact permissions"); }
+		for (int reopens = 0;; ++reopens) {
+			int fd;
+			do { fd = ::openat(directory_, component.c_str(), flags, 0600); } while (fd < 0 && errno == EINTR);
+			if (fd < 0) { detail::system_failure(create ? "create journal file" : "open existing journal file"); }
+			bool moved = false;
+			try {
+				if (opened_) { opened_(directory_, component.c_str(), opened_context_); }
+				// Artifact readers may run under a different UID in a system service.
+				// Apply the selected read-only sharing mode before Create can succeed;
+				// the stable owner lock always remains private, regardless of umask.
+				if (create) {
+					auto mode = name == "owner.lock" ? 0600u : artifact_mode_;
+					int result;
+					do { result = ::fchmod(fd, mode); } while (result < 0 && errno == EINTR);
+					if (result < 0) { detail::system_failure("set artifact permissions"); }
+				}
+				struct stat status{};
+				if (::fstat(fd, &status)) { detail::system_failure("stat journal file"); }
+				moved = !create && status.st_nlink == 0;
+				if (!moved) {
+					detail::validate_file(status);
+					if (status.st_dev != device_) { throw std::runtime_error("journal file must share its directory's device"); }
+				}
 			}
-			detail::validate_file(fd);
-			struct stat status{};
-			if (::fstat(fd, &status)) { detail::system_failure("stat journal device"); }
-			if (status.st_dev != device_) { throw std::runtime_error("journal file must share its directory's device"); }
+			catch (...) { ::close(fd); throw; }
+			if (!moved) { return fd; }
+			::close(fd);
+			if (reopens == detail::moved_name_reopens) {
+				throw std::system_error(ENOENT, std::generic_category(), "open existing journal file: the name kept moving");
+			}
 		}
-		catch (...) { ::close(fd); throw; }
-		return fd;
 	}
 	std::unique_ptr<File> file(std::string_view name, bool create, bool read_only = false) {
 		auto result = control<detail::PosixFile>(-1, sync_calls_);
@@ -502,6 +518,8 @@ private:
 	std::atomic<bool> file_claimed_{false}, directory_claimed_{false};
 	DirectoryTrust trust_;
 	FlockCall flock_ = &::flock;
+	OpenedCall opened_ = nullptr;
+	void* opened_context_ = nullptr;
 	detail::SyncCalls sync_calls_;
 #ifdef KRONUZ_COMPLETION_STATFS
 	StatfsCall statfs_ = nullptr;
