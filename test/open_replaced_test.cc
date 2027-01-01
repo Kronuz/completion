@@ -126,7 +126,7 @@ void unpaused_window(const fs::path& root) {
 	const int directory = ::open((root / "window").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	check(directory >= 0, "open the window directory");
 	Replacer writer(io, "w");
-	std::uint64_t opens = 0, moved = 0, runs = 0, longest = 0, longest_inodes = 0, longest_stale = 0, longest_us = 0;
+	std::uint64_t opens = 0, moved = 0, stale = 0, runs = 0, longest = 0, longest_inodes = 0, longest_stale = 0, longest_us = 0;
 	std::uint64_t run = 0, run_stale = 0, last_inode = 0, run_inodes = 0;
 	auto run_start = std::chrono::steady_clock::now();
 	const auto until = run_start + std::chrono::seconds(60);
@@ -150,14 +150,14 @@ void unpaused_window(const fs::path& root) {
 		++moved;
 		if (!run++) { ++runs; run_inodes = 0; run_stale = 0; last_inode = 0; run_start = std::chrono::steady_clock::now(); }
 		if (static_cast<std::uint64_t>(status.st_ino) != last_inode) { ++run_inodes; last_inode = static_cast<std::uint64_t>(status.st_ino); }
-		if (!::fstatat(directory, "w", &named, AT_SYMLINK_NOFOLLOW) && named.st_ino == status.st_ino) { ++run_stale; }
+		if (!::fstatat(directory, "w", &named, AT_SYMLINK_NOFOLLOW) && named.st_ino == status.st_ino) { ++run_stale; ++stale; }
 	}
 	writer.stop();
 	::close(directory);
-	std::printf("unpaused: %llu opens beside %llu renames: %llu met st_nlink == 0 in %llu runs; longest run %llu opens "
+	std::printf("unpaused: %llu opens beside %llu renames: %llu met st_nlink == 0 (%llu with the name still on that inode) in %llu runs; longest run %llu opens "
 		"over %llu us, %llu distinct inodes, %llu with the name still on that inode\n",
 		static_cast<unsigned long long>(opens), static_cast<unsigned long long>(writer.published()),
-		static_cast<unsigned long long>(moved), static_cast<unsigned long long>(runs),
+		static_cast<unsigned long long>(moved), static_cast<unsigned long long>(stale), static_cast<unsigned long long>(runs),
 		static_cast<unsigned long long>(longest), static_cast<unsigned long long>(longest_us),
 		static_cast<unsigned long long>(longest_inodes), static_cast<unsigned long long>(longest_stale));
 }
